@@ -1,4 +1,4 @@
-// API di ricezione dei report ACScan (Node.js >= 18, nessuna dipendenza).
+// API di ricezione dei report xyre.ac (Node.js >= 18, nessuna dipendenza).
 //
 //   GET  /v1/challenge  -> { "nonce": "..." }           nonce monouso, valido 2 minuti
 //   POST /v1/report     -> corpo binario cifrato         ECDH P-256 effimero + AES-256-GCM
@@ -12,7 +12,7 @@
 //   BIND                     indirizzo di ascolto                               [127.0.0.1]
 //   PRIVATE_KEY_FILE         chiave privata generata da keygen.js               [./private_key.pem]
 //   REPORT_DIR               cartella dove salvare i report completi            [./reports]
-//   ALLOWED_SCANNER_SHA256   hash degli acscan.exe ufficiali, separati da virgola (facoltativo)
+//   ALLOWED_SCANNER_SHA256   hash degli xyre.exe ufficiali, separati da virgola (facoltativo)
 //   TRUST_PROXY              "1" se dietro reverse proxy (usa X-Forwarded-For per il rate limit)
 const http = require('http');
 const crypto = require('crypto');
@@ -114,12 +114,14 @@ async function forward(report, meta, ip, file) {
     { name: 'PC', value: clip(report.host || '—', 100), inline: true },
     { name: 'IP', value: clip(ip, 60), inline: true },
     { name: 'Conteggi', value: `CRITICAL ${meta.counts.CRITICAL} · HIGH ${meta.counts.HIGH} · MEDIUM ${meta.counts.MEDIUM} · LOW ${meta.counts.LOW}`, inline: false },
+    { name: 'HWID', value: ['tpm_ek', 'smbios_uuid', 'machine_guid'].map(k => `${k.split('_')[0]} \`${clip(report.hwid?.[k] || '—', 13)}\``).join(' · ') +
+        (report.hwid?.generic_serials ? ' · ⚠ seriali generici' : ''), inline: false },
     { name: 'Processo', value: clip(report.target?.path || 'solo sistema', 300), inline: false },
     { name: 'Scanner', value: `${report.elevated ? 'amministratore' : 'NON amministratore (controlli ridotti)'}` +
         (meta.official === null ? '' : meta.official ? ' · build ufficiale' : ' · ⚠ BUILD NON RICONOSCIUTA'), inline: false },
   ];
   const payload = {
-    username: 'ACScan',
+    username: 'xyre.ac',
     embeds: [{ title: `Verdetto: ${meta.verdict}`, color, description: clip(top || 'Nessun rilevamento di rilievo.', 3900), fields,
                footer: { text: `report completo: ${path.basename(file)}` }, timestamp: new Date().toISOString() }],
   };
@@ -175,5 +177,5 @@ const server = http.createServer((req, res) => {
 server.requestTimeout = 20000;
 server.headersTimeout = 10000;
 server.listen(PORT, BIND, () => {
-  console.log(`ACScan API in ascolto su http://${BIND}:${PORT}  (webhook ${WEBHOOK_URL ? 'configurato' : 'NON configurato'})`);
+  console.log(`xyre.ac API in ascolto su http://${BIND}:${PORT}  (webhook ${WEBHOOK_URL ? 'configurato' : 'NON configurato'})`);
 });

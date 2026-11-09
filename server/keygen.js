@@ -1,13 +1,13 @@
 // Genera la coppia di chiavi del server e scrive la chiave pubblica nel client.
 //   node keygen.js [URL_API_DI_DEFAULT]
 // - private_key.pem resta SOLO sul server (non va mai distribuita né messa nel client)
-// - ../acscan/acs_config.h viene compilato dentro acscan.exe
+// - ../xyre/acs_config.h viene compilato dentro xyre.exe
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
 const keyFile = path.join(__dirname, 'private_key.pem');
-const cfgFile = path.join(__dirname, '..', 'acscan', 'acs_config.h');
+const cfgFile = path.join(__dirname, '..', 'xyre', 'acs_config.h');
 const defaultApi = process.argv[2] || '';
 
 let privateKey;
@@ -29,4 +29,4 @@ fs.writeFileSync(cfgFile,
   '// URL dell\'API usato se non si passa --api (vuoto = nessun invio automatico)\n' +
   `#define ACS_DEFAULT_API "${defaultApi.replace(/["\\]/g, '')}"\n`);
 console.log('Configurazione del client scritta:', cfgFile);
-console.log('Ricompila acscan.exe con build.bat.');
+console.log('Ricompila xyre.exe con build.bat.');

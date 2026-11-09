@@ -1,9 +1,9 @@
-// ACScan - scanner anti-cheat user-mode per Windows x64
+// xyre.ac - scanner anti-cheat user-mode per Windows x64
 // Rileva: DLL injection, manual map, thread iniettati, hook/patch del codice,
 // handle esterni sul processo, overlay, driver non firmati / vulnerabili,
 // stato di DSE / test signing / Secure Boot / hypervisor, bootloader EFI non firmati.
 //
-// Build: cl /nologo /std:c++17 /O2 /EHsc /utf-8 /W3 acscan.cpp
+// Build: cl /nologo /std:c++17 /O2 /EHsc /utf-8 /W3 xyre.cpp
 #define NOMINMAX
 #include <windows.h>
 #include <winternl.h>
@@ -22,6 +22,8 @@
 #include <sddl.h>
 #include <tbs.h>
 #include <winhttp.h>
+#include <ncrypt.h>
+#include <fltuser.h>
 #include <intrin.h>
 #include "acs_config.h"     // chiave pubblica del server e URL API di default (generato da server/keygen.js)
 #include <cstdio>
@@ -47,6 +49,8 @@
 #pragma comment(lib, "tbs.lib")
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "ncrypt.lib")
+#pragma comment(lib, "fltlib.lib")
 
 typedef unsigned long long u64;
 
@@ -884,7 +888,11 @@ static std::wstring NormalizeDriverPath(const std::wstring& raw) {
     else if (lp.compare(0, 4, L"\\??\\") == 0) p = raw.substr(4);
     else if (lp.compare(0, 9, L"system32\\") == 0) p = win + L"\\" + raw;
     else if (lp.compare(0, 9, L"\\windows\\") == 0) p = win.substr(0, 2) + raw;
-    else if (raw.find(L'\\') == std::wstring::npos) p = win + L"\\System32\\drivers\\" + raw;
+    else if (raw.find(L'\\') == std::wstring::npos) {
+        // nome senza percorso: di norma in System32\drivers, ma alcuni driver (es. Sysmon) stanno nella cartella di Windows
+        p = win + L"\\System32\\drivers\\" + raw;
+        if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES && GetFileAttributesW((win + L"\\" + raw).c_str()) != INVALID_FILE_ATTRIBUTES) p = win + L"\\" + raw;
+    }
     return p;
 }
 
@@ -1573,7 +1581,7 @@ static bool Http(const std::wstring& url, const wchar_t* verb, const BYTE* body,
     bool https = uc.nScheme == INTERNET_SCHEME_HTTPS;
     std::wstring h = Lower(host);
     if (!https && h != L"localhost" && h != L"127.0.0.1") { err = L"HTTP in chiaro è consentito solo verso localhost: usa https://"; return false; }
-    HINTERNET s = WinHttpOpen(L"ACScan/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0), c = nullptr, r = nullptr;
+    HINTERNET s = WinHttpOpen(L"xyre.ac/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0), c = nullptr, r = nullptr;
     bool ok = false; status = 0; resp.clear();
     if (s) {
         WinHttpSetTimeouts(s, 8000, 8000, 15000, 15000);
@@ -1591,6 +1599,109 @@ static bool Http(const std::wstring& url, const wchar_t* verb, const BYTE* body,
     if (c) WinHttpCloseHandle(c);
     if (s) WinHttpCloseHandle(s);
     return ok;
+}
+
+// ───────────────────────────── 15. driver minifilter ─────────────────────────────
+// I filtri del file system vedono e possono nascondere ogni accesso ai file: un filtro non firmato o senza
+// driver su disco è un forte indizio di un driver che nasconde qualcosa.
+
+static void CheckMinifilters() {
+    BYTE buf[4096]; DWORD ret = 0; HANDLE find = INVALID_HANDLE_VALUE;
+    HRESULT hr = FilterFindFirst(FilterAggregateBasicInformation, buf, sizeof(buf), &ret, &find);
+    if (FAILED(hr)) {
+        Report(S_INFO, L"MINIFILTER", g_elevated ? F(L"Impossibile elencare i minifilter (0x%08X)", hr) : L"Elenco dei minifilter saltato (servono privilegi di amministratore)");
+        return;
+    }
+    int total = 0, bad = 0;
+    do {
+        for (auto info = (FILTER_AGGREGATE_BASIC_INFORMATION*)buf;;) {
+            if (info->Flags & FLTFL_AGGREGATE_INFO_IS_MINIFILTER) {
+                auto& mf = info->Type.MiniFilter;
+                std::wstring name((const wchar_t*)((BYTE*)info + mf.FilterNameBufferOffset), mf.FilterNameLength / 2);
+                std::wstring alt((const wchar_t*)((BYTE*)info + mf.FilterAltitudeBufferOffset), mf.FilterAltitudeLength / 2);
+                total++;
+                wchar_t img[1024] = L""; DWORD cb = sizeof(img);
+                std::wstring key = L"SYSTEM\\CurrentControlSet\\Services\\" + name;
+                bool hasSvc = RegGetValueW(HKEY_LOCAL_MACHINE, key.c_str(), L"ImagePath", RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, nullptr, img, &cb) == ERROR_SUCCESS && img[0];
+                std::wstring path = NormalizeDriverPath(hasSvc ? std::wstring(img) : name + L".sys");
+                SigState s = FileSig(path);
+                std::wstring det = F(L"altitude %s | istanze %lu | %s", alt.c_str(), mf.NumberOfInstances, path.c_str());
+                if (!hasSvc && s == SIG_ERROR) { bad++; Report(S_HIGH, L"MINIFILTER", F(L"Minifilter attivo senza servizio né driver su disco: %s", name.c_str()), det); }
+                else if (s == SIG_ERROR) { bad++; Report(S_HIGH, L"MINIFILTER", F(L"Minifilter attivo ma il file del driver non esiste più: %s", name.c_str()), det); }
+                else if (s != SIG_TRUSTED) { bad++; Report(S_HIGH, L"MINIFILTER", F(L"Minifilter %s: %s", SigText(s), name.c_str()), det); }
+                else if (RiskyDir(Lower(path)) || Contains(Lower(path), L"\\users\\")) { bad++; Report(S_HIGH, L"MINIFILTER", F(L"Minifilter caricato da una cartella utente: %s", name.c_str()), det); }
+            }
+            if (!info->NextEntryOffset) break;
+            info = (FILTER_AGGREGATE_BASIC_INFORMATION*)((BYTE*)info + info->NextEntryOffset);
+        }
+    } while (SUCCEEDED(FilterFindNext(find, FilterAggregateBasicInformation, buf, sizeof(buf), &ret)));
+    FilterFindClose(find);
+    Report(S_INFO, L"MINIFILTER", F(L"%d minifilter attivi analizzati, %d anomali", total, bad));
+}
+
+// ───────────────────────────── 16. identità hardware ─────────────────────────────
+// Impronte del PC per riconoscere lo stesso giocatore dopo un ban. Nel report finiscono solo gli hash SHA-256.
+
+static std::string Sha256Hex(const BYTE* p, size_t n) {
+    BCRYPT_ALG_HANDLE alg = nullptr; BYTE hash[32];
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) return "";
+    NTSTATUS st = BCryptHash(alg, nullptr, 0, (PUCHAR)p, (ULONG)n, hash, 32);
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return st >= 0 ? BytesToHex(hash, 32) : "";
+}
+
+struct Hwid { std::string tpm, smbios, machine; bool genericSerials = false; };
+static Hwid g_hwid;
+
+static void CollectHwid() {
+    // 1) chiave di endorsement del TPM: unica per chip, non modificabile via software
+    NCRYPT_PROV_HANDLE prov = 0;
+    if (NCryptOpenStorageProvider(&prov, L"Microsoft Platform Crypto Provider", 0) == ERROR_SUCCESS) {
+        BYTE ek[2048]; DWORD cb = 0;
+        if (NCryptGetProperty(prov, L"PCP_EKPUB", ek, sizeof(ek), &cb, 0) == ERROR_SUCCESS && cb) g_hwid.tpm = Sha256Hex(ek, cb);
+        NCryptFreeObject(prov);
+    }
+    // 2) SMBIOS: UUID di sistema e seriale della scheda madre
+    DWORD sz = GetSystemFirmwareTable('RSMB', 0, nullptr, 0);
+    std::vector<BYTE> tbl(sz);
+    std::string boardSerial; bool uuidGeneric = true, haveUuid = false;
+    if (sz > 8 && GetSystemFirmwareTable('RSMB', 0, tbl.data(), sz) == sz) {
+        const BYTE* p = tbl.data() + 8; const BYTE* end = p + std::min<DWORD>(*(DWORD*)(tbl.data() + 4), sz - 8);
+        while (p + 4 <= end) {
+            BYTE type = p[0], len = p[1];
+            if (len < 4 || p + len > end) break;
+            const BYTE* strs = p + len;
+            auto str = [&](BYTE idx) -> std::string {
+                const char* s = (const char*)strs;
+                for (BYTE i = 1; i < idx && s < (const char*)end && *s; i++) s += strnlen(s, (const char*)end - s) + 1;
+                return idx && s < (const char*)end ? std::string(s, strnlen(s, (const char*)end - s)) : std::string();
+            };
+            if (type == 1 && len >= 0x19) {
+                haveUuid = true;
+                for (int i = 0; i < 16; i++) if (p[8 + i] != 0x00 && p[8 + i] != 0xFF) uuidGeneric = false;
+                if (!uuidGeneric) g_hwid.smbios = Sha256Hex(p + 8, 16);
+            } else if (type == 2 && len >= 8) boardSerial = str(p[7]);
+            if (type == 127) break;
+            const BYTE* q = strs;
+            while (q + 1 < end && (q[0] || q[1])) q++;
+            p = q + 2;
+        }
+    }
+    // 3) MachineGuid di Windows (cambia reinstallando: utile solo insieme agli altri)
+    wchar_t guid[128] = L""; DWORD cb = sizeof(guid);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Cryptography", L"MachineGuid", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, nullptr, guid, &cb) == ERROR_SUCCESS)
+        g_hwid.machine = Sha256Hex((const BYTE*)guid, wcslen(guid) * sizeof(wchar_t));
+
+    std::wstring ls = Lower(Wide(boardSerial.c_str()));
+    static const wchar_t* generic[] = { L"", L"default string", L"to be filled by o.e.m.", L"none", L"not specified", L"system serial number", L"123456789", L"0", L"n/a" };
+    bool serialGeneric = false; for (auto g : generic) if (ls == g) serialGeneric = true;
+    g_hwid.genericSerials = (haveUuid && uuidGeneric) || serialGeneric;
+
+    auto shortId = [](const std::string& h) { return h.empty() ? std::wstring(L"non disponibile") : Wide(h.substr(0, 16).c_str()) + L"…"; };
+    Report(S_INFO, L"HWID", L"Impronte hardware calcolate (nel report solo gli hash)",
+        L"TPM " + shortId(g_hwid.tpm) + L" | SMBIOS " + shortId(g_hwid.smbios) + L" | MachineGuid " + shortId(g_hwid.machine));
+    if (g_hwid.tpm.empty()) Report(S_LOW, L"HWID", L"Nessuna chiave TPM leggibile: l'identità del PC si basa solo su valori falsificabili via software", L"TPM assente o disattivato nel BIOS");
+    if (g_hwid.genericSerials) Report(S_LOW, L"HWID", L"Seriali di scheda madre generici o azzerati", L"Normale su alcune schede economiche, ma è anche l'effetto tipico di uno spoofer HWID");
 }
 
 // ───────────────────────────── main ─────────────────────────────
@@ -1642,11 +1753,13 @@ static std::string JsonEsc(const std::wstring& w) {
 }
 static std::string BuildJson(const Target* t, const char* verdict, int score, const std::wstring& player, const std::string& nonce) {
     wchar_t host[256] = L""; DWORD n = 256; GetComputerNameW(host, &n);
-    std::string j = "{\n  \"scanner\": \"ACScan 1.0\",\n  \"scanner_sha256\": \"" + SelfSha256() + "\",\n";
+    std::string j = "{\n  \"scanner\": \"xyre.ac 1.0\",\n  \"scanner_sha256\": \"" + SelfSha256() + "\",\n";
     j += "  \"timestamp\": " + std::to_string((long long)time(nullptr)) + ",\n";
     if (!nonce.empty()) j += "  \"nonce\": \"" + nonce + "\",\n";
     j += "  \"player\": \"" + JsonEsc(player) + "\",\n  \"host\": \"" + JsonEsc(host) + "\",\n";
     j += std::string("  \"elevated\": ") + (g_elevated ? "true" : "false") + ",\n";
+    j += "  \"hwid\": { \"tpm_ek\": \"" + g_hwid.tpm + "\", \"smbios_uuid\": \"" + g_hwid.smbios + "\", \"machine_guid\": \"" + g_hwid.machine +
+        "\", \"generic_serials\": " + (g_hwid.genericSerials ? "true" : "false") + " },\n";
     if (t) j += "  \"target\": { \"pid\": " + std::to_string(t->pid) + ", \"path\": \"" + JsonEsc(t->path) + "\" },\n";
     j += std::string("  \"verdict\": \"") + verdict + "\",\n  \"score\": " + std::to_string(score) + ",\n  \"findings\": [\n";
     for (size_t i = 0; i < g_findings.size(); i++) {
@@ -1732,10 +1845,10 @@ int wmain(int argc, wchar_t** argv) {
         else targetArg = a;
     }
     SetConsoleTextAttribute(g_con, 11);
-    Out(L"ACScan 1.0 - scanner anti-cheat (user-mode)\n");
+    Out(L"xyre.ac 1.0 - scanner anti-cheat (user-mode)\n");
     SetConsoleTextAttribute(g_con, 7);
     if (help) {
-        Out(L"\nUso:  acscan.exe [processo.exe | PID] [--json report.json] [--watch secondi]\n\n"
+        Out(L"\nUso:  xyre.exe [processo.exe | PID] [--json report.json] [--watch secondi]\n\n"
             L"  senza processo    controlla solo il sistema (kernel, driver, boot, EFI, tool)\n"
             L"  processo.exe/PID  aggiunge la scansione del processo di gioco\n"
             L"  --json file       salva il report in JSON\n"
@@ -1758,6 +1871,9 @@ int wmain(int argc, wchar_t** argv) {
     CheckKernelPosture();
     Section(L"Kernel: driver caricati");
     CheckDrivers();
+    CheckMinifilters();
+    Section(L"Identità hardware");
+    CollectHwid();
     Section(L"Boot / EFI / hypervisor");
     CheckBoot();
     CheckEsp();

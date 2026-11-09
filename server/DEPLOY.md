@@ -1,4 +1,4 @@
-# Mettere online l'API di ACScan
+# Mettere online l'API di xyre.ac
 
 > **Installazione attuale:** VPS AWS EC2 (Amazon Linux 2023, regione eu-north-1) con Elastic IP
 > `13.61.245.122`, API su `https://13-61-245-122.sslip.io`, file in `/home/ec2-user/acscan`.
@@ -91,16 +91,16 @@ Sul PC dove compili lo scanner imposta l'URL di default e ricompila:
 
 ```bash
 node server/keygen.js https://ac.tuodominio.it
-acscan\build.bat
+xyre\build.bat
 ```
 
 `keygen.js` riusa la chiave privata esistente: non la rigenera. Da quel momento
-`acscan.exe gioco.exe --player ID` invia il report da solo, senza `--api`.
+`xyre.exe gioco.exe --player ID` invia il report da solo, senza `--api`.
 
 ## 4. Gestione
 
 - **Report completi:** in `reports/` sul server, uno per invio. Il webhook riceve solo il riepilogo.
-- **Build ufficiali:** metti in `.env` `ALLOWED_SCANNER_SHA256=<hash>` (hash SHA-256 di `acscan.exe`,
+- **Build ufficiali:** metti in `.env` `ALLOWED_SCANNER_SHA256=<hash>` (hash SHA-256 di `xyre.exe`,
   più hash separati da virgola) e riavvia; il webhook segnala le build non riconosciute.
 - **Cambio webhook:** modifica `WEBHOOK_URL` in `.env`, poi `docker compose up -d`.
 - **Chiave compromessa:** cancella `private_key.pem`, rilancia `keygen.js`, ricompila e ridistribuisci

@@ -1,4 +1,4 @@
-# Messa online dell'API ACScan: Node (solo rete interna) + Caddy (HTTPS automatico con Let's Encrypt).
+# Messa online dell'API xyre.ac: Node (solo rete interna) + Caddy (HTTPS automatico con Let's Encrypt).
 # Avvio:  docker compose up -d        Log:  docker compose logs -f api
 services:
   api:

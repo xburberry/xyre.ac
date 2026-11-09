@@ -1,4 +1,4 @@
-// Bersaglio di prova per ACScan: simula SU SE STESSO gli artefatti tipici di un'iniezione
+// Bersaglio di prova per xyre.ac: simula SU SE STESSO gli artefatti tipici di un'iniezione
 // (non tocca nessun altro processo). Serve solo a verificare che lo scanner li rilevi.
 #include <windows.h>
 #include <cstdio>
@@ -7,7 +7,7 @@
 #pragma comment(lib, "user32.lib")
 
 static DWORD WINAPI Sleeper(LPVOID) { Sleep(INFINITE); return 0; }
-static const wchar_t* kTargetTitle = L"ACScan selftest target";
+static const wchar_t* kTargetTitle = L"xyre.ac selftest target";
 
 static HWND MakeWindow(const wchar_t* cls, const wchar_t* title, DWORD ex, DWORD style, RECT r) {
     WNDCLASSW wc{}; wc.lpfnWndProc = DefWindowProcW; wc.hInstance = GetModuleHandleW(nullptr); wc.lpszClassName = cls;
@@ -25,7 +25,7 @@ static int OverlayMode(DWORD pid) {
     HWND target = FindWindowW(nullptr, kTargetTitle);
     RECT r{ 100, 100, 580, 420 };
     if (target) GetWindowRect(target, &r);
-    HWND w = MakeWindow(L"AcsTestOverlay", L"ACScan selftest overlay", WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, WS_POPUP, r);
+    HWND w = MakeWindow(L"AcsTestOverlay", L"xyre.ac selftest overlay", WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, WS_POPUP, r);
     SetLayeredWindowAttributes(w, 0, 1, LWA_ALPHA);
     SetWindowDisplayAffinity(w, WDA_EXCLUDEFROMCAPTURE);
     HANDLE h = OpenProcess(PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, pid);

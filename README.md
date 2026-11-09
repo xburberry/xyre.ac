@@ -1,4 +1,4 @@
-# ACScan
+# xyre.ac
 
 Scanner anti-cheat user-mode per Windows x64 con invio cifrato dei report a un server.
 
@@ -6,7 +6,7 @@ Scanner anti-cheat user-mode per Windows x64 con invio cifrato dei report a un s
 
 | Cartella | Contenuto |
 |---|---|
-| `acscan/` | Lo scanner (`acscan.cpp`), il bersaglio di prova (`selftest.cpp`, `selftest_dll.cpp`) e `build.bat` |
+| `xyre/` | Lo scanner (`xyre.cpp`), il bersaglio di prova (`selftest.cpp`, `selftest_dll.cpp`) e `build.bat` |
 | `server/` | L'API che riceve i report (`server.js`), la generazione chiavi (`keygen.js`) e i file per la messa online |
 
 ## Compilare
@@ -14,17 +14,17 @@ Scanner anti-cheat user-mode per Windows x64 con invio cifrato dei report a un s
 Serve Visual Studio con il carico di lavoro C++.
 
 ```bat
-acscan\build.bat
+xyre\build.bat
 ```
 
-Produce `acscan.exe`, `selftest.exe` e `acs_test_loader.dll` (questi ultimi due servono solo per i test).
+Produce `xyre.exe`, `selftest.exe` e `acs_test_loader.dll` (questi ultimi due servono solo per i test).
 
 ## Usare
 
 Da eseguire come amministratore:
 
 ```bat
-acscan.exe gioco.exe --player ID_GIOCATORE
+xyre.exe gioco.exe --player ID_GIOCATORE
 ```
 
 - `--watch N` riscansiona ogni N secondi finché il gioco è aperto
@@ -39,7 +39,7 @@ Codice di uscita: 0 pulito, 1 sospetto, 2 rilevamento grave.
 Vedi [server/DEPLOY.md](server/DEPLOY.md). I segreti (`server/.env`, `server/private_key.pem`) non sono nel repository:
 copia `server/.env.example` in `server/.env`, e genera la chiave con `node server/keygen.js URL_API`.
 
-`acscan/acs_config.h` contiene la chiave **pubblica** del server e l'URL di default: va rigenerato con `keygen.js`
+`xyre/acs_config.h` contiene la chiave **pubblica** del server e l'URL di default: va rigenerato con `keygen.js`
 se si cambia chiave o indirizzo.
 
 ## Limiti
