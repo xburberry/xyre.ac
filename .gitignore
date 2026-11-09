@@ -17,3 +17,6 @@ server/reports/
 # report locali di prova
 acscan/*.json
 acscan/admin_out.txt
+
+# analisi di un eseguibile di terzi: contiene il campione, non va nel repository
+analisi-keller/
