@@ -1,0 +1,4 @@
+* text=auto
+*.bat text eol=crlf
+# i file del server vengono copiati su Linux: sempre LF
+server/** text eol=lf

@@ -1,0 +1,19 @@
+# HTTPS automatico per il dominio indicato in ACS_DOMAIN (file .env).
+{$ACS_DOMAIN} {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+
+	# solo i due endpoint dell'API; tutto il resto risponde 404
+	@api path /v1/challenge /v1/report
+	handle @api {
+		request_body {
+			max_size 4MB
+		}
+		reverse_proxy api:8787
+	}
+	handle {
+		respond 404
+	}
+}

@@ -1,0 +1,42 @@
+# Messa online dell'API ACScan: Node (solo rete interna) + Caddy (HTTPS automatico con Let's Encrypt).
+# Avvio:  docker compose up -d        Log:  docker compose logs -f api
+services:
+  api:
+    image: node:24-alpine
+    working_dir: /app
+    command: ["node", "server.js"]
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    env_file: .env                  # WEBHOOK_URL (e facoltativamente ALLOWED_SCANNER_SHA256)
+    environment:                    # questi valori hanno la precedenza su quelli del file .env
+      BIND: 0.0.0.0                 # raggiungibile solo da Caddy sulla rete interna di compose
+      PORT: "8787"
+      TRUST_PROXY: "1"
+      PRIVATE_KEY_FILE: /run/keys/private_key.pem
+      REPORT_DIR: /data/reports
+    volumes:
+      - ./server.js:/app/server.js:ro
+      - ./private_key.pem:/run/keys/private_key.pem:ro
+      - ./reports:/data/reports
+    expose: ["8787"]                # NON pubblicata sull'host: da fuori si passa solo da Caddy
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on: [api]
+    ports:
+      - "80:80"                     # serve a Let's Encrypt e al redirect verso HTTPS
+      - "443:443"
+    environment:
+      ACS_DOMAIN: ${ACS_DOMAIN:?imposta ACS_DOMAIN nel file .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data            # certificati: non cancellare questo volume
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -1,0 +1,1818 @@
+// ACScan - scanner anti-cheat user-mode per Windows x64
+// Rileva: DLL injection, manual map, thread iniettati, hook/patch del codice,
+// handle esterni sul processo, overlay, driver non firmati / vulnerabili,
+// stato di DSE / test signing / Secure Boot / hypervisor, bootloader EFI non firmati.
+//
+// Build: cl /nologo /std:c++17 /O2 /EHsc /utf-8 /W3 acscan.cpp
+#define NOMINMAX
+#include <windows.h>
+#include <winternl.h>
+#include <tlhelp32.h>
+#include <psapi.h>
+#include <wincrypt.h>
+#include <wintrust.h>
+#include <softpub.h>
+#include <mscat.h>
+#include <winioctl.h>
+#include <bcrypt.h>
+#include <dwmapi.h>
+#include <winevt.h>
+#include <setupapi.h>
+#include <shellapi.h>
+#include <sddl.h>
+#include <tbs.h>
+#include <winhttp.h>
+#include <intrin.h>
+#include "acs_config.h"     // chiave pubblica del server e URL API di default (generato da server/keygen.js)
+#include <cstdio>
+#include <cstdarg>
+#include <cwctype>
+#include <ctime>
+#include <string>
+#include <vector>
+#include <map>
+#include <set>
+#include <algorithm>
+
+#pragma comment(lib, "ntdll.lib")
+#pragma comment(lib, "wintrust.lib")
+#pragma comment(lib, "crypt32.lib")
+#pragma comment(lib, "psapi.lib")
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "wevtapi.lib")
+#pragma comment(lib, "setupapi.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "tbs.lib")
+#pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "bcrypt.lib")
+
+typedef unsigned long long u64;
+
+// ───────────────────────────── output / findings ─────────────────────────────
+
+enum Sev { S_INFO = 0, S_LOW, S_MEDIUM, S_HIGH, S_CRITICAL };
+static const wchar_t* kSevName[] = { L"INFO", L"LOW", L"MEDIUM", L"HIGH", L"CRITICAL" };
+static const WORD kSevColor[] = { 8, 11, 14, 12, 13 };
+
+struct Finding { Sev sev; std::wstring cat, title, detail; };
+static std::vector<Finding> g_findings;
+static std::set<std::wstring> g_seen;
+static HANDLE g_con = nullptr;
+static bool g_elevated = false;
+
+static std::string Utf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s(n, 0);
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &s[0], n, nullptr, nullptr);
+    return s;
+}
+static std::wstring Wide(const char* a) {
+    int n = MultiByteToWideChar(CP_ACP, 0, a, -1, nullptr, 0);
+    std::wstring w(n > 0 ? n - 1 : 0, 0);
+    if (n > 1) MultiByteToWideChar(CP_ACP, 0, a, -1, &w[0], n);
+    return w;
+}
+static void Out(const std::wstring& w) {
+    std::string s = Utf8(w);
+    fwrite(s.data(), 1, s.size(), stdout);
+    fflush(stdout);
+}
+static std::wstring F(const wchar_t* fmt, ...) {
+    wchar_t buf[2048];
+    va_list ap; va_start(ap, fmt);
+    _vsnwprintf_s(buf, _countof(buf), _TRUNCATE, fmt, ap);
+    va_end(ap);
+    return buf;
+}
+static std::wstring Lower(std::wstring s) {
+    for (auto& c : s) c = (wchar_t)towlower(c);
+    return s;
+}
+static std::wstring BaseName(const std::wstring& p) {
+    size_t i = p.find_last_of(L"\\/");
+    return i == std::wstring::npos ? p : p.substr(i + 1);
+}
+static std::wstring DirName(const std::wstring& p) {
+    size_t i = p.find_last_of(L"\\/");
+    return i == std::wstring::npos ? L"" : p.substr(0, i);
+}
+static bool Contains(const std::wstring& hay, const wchar_t* needle) {
+    return hay.find(needle) != std::wstring::npos;
+}
+
+static std::wstring g_ctx;          // prefisso del titolo (es. il processo host che si sta analizzando)
+static Sev g_minSev = S_INFO;       // sotto questa gravità non si segnala (usato per gli host overlay, molto rumorosi)
+
+static void Report(Sev sev, const wchar_t* cat, const std::wstring& titleIn, const std::wstring& detail = L"") {
+    if (sev < g_minSev) return;
+    std::wstring title = g_ctx + titleIn;
+    std::wstring key = std::wstring(cat) + L"|" + title + L"|" + detail;
+    if (!g_seen.insert(key).second) return;
+    g_findings.push_back({ sev, cat, title, detail });
+    SetConsoleTextAttribute(g_con, kSevColor[sev]);
+    Out(F(L"[%-8s] ", kSevName[sev]));
+    SetConsoleTextAttribute(g_con, 15);
+    Out(F(L"%s: %s\n", cat, title.c_str()));
+    SetConsoleTextAttribute(g_con, 7);
+    if (!detail.empty()) Out(L"           " + detail + L"\n");
+}
+static void Section(const wchar_t* name) {
+    SetConsoleTextAttribute(g_con, 10);
+    Out(F(L"\n== %s ==\n", name));
+    SetConsoleTextAttribute(g_con, 7);
+}
+
+// ───────────────────────────── native API ─────────────────────────────
+
+extern "C" NTSTATUS NTAPI NtQuerySystemInformation(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PULONG);
+extern "C" NTSTATUS NTAPI NtQueryInformationThread(HANDLE, THREADINFOCLASS, PVOID, ULONG, PULONG);
+
+#define SysModuleInformation        ((SYSTEM_INFORMATION_CLASS)11)
+#define SysKernelDebuggerInfo       ((SYSTEM_INFORMATION_CLASS)35)
+#define SysExtendedHandleInfo       ((SYSTEM_INFORMATION_CLASS)64)
+#define SysCodeIntegrityInfo        ((SYSTEM_INFORMATION_CLASS)103)
+#define SysSecureBootInfo           ((SYSTEM_INFORMATION_CLASS)145)
+#define ThreadQuerySetWin32Start    ((THREADINFOCLASS)9)
+
+struct KMODULE {
+    HANDLE Section; PVOID MappedBase; PVOID ImageBase; ULONG ImageSize; ULONG Flags;
+    USHORT LoadOrderIndex, InitOrderIndex, LoadCount, OffsetToFileName;
+    UCHAR FullPathName[256];
+};
+struct KMODULES { ULONG Count; KMODULE Modules[1]; };
+
+struct HENTRY {
+    PVOID Object; ULONG_PTR Pid; ULONG_PTR Handle; ULONG Access;
+    USHORT BackTrace; USHORT TypeIndex; ULONG Attributes; ULONG Reserved;
+};
+struct HINFO { ULONG_PTR Count; ULONG_PTR Reserved; HENTRY Handles[1]; };
+
+static bool QuerySystem(SYSTEM_INFORMATION_CLASS cls, std::vector<BYTE>& buf) {
+    ULONG size = 1 << 20;
+    for (int i = 0; i < 10; i++) {
+        buf.resize(size);
+        ULONG ret = 0;
+        NTSTATUS st = NtQuerySystemInformation(cls, buf.data(), size, &ret);
+        if (st >= 0) return true;
+        if ((ULONG)st != 0xC0000004 && (ULONG)st != 0xC0000023) return false;
+        size = std::max<ULONG>(size * 2, ret + 0x10000);
+    }
+    return false;
+}
+
+// ───────────────────────────── helpers di sistema ─────────────────────────────
+
+static bool IsElevated() {
+    HANDLE tok; TOKEN_ELEVATION e{}; DWORD cb = 0; bool r = false;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+        if (GetTokenInformation(tok, TokenElevation, &e, sizeof(e), &cb)) r = e.TokenIsElevated != 0;
+        CloseHandle(tok);
+    }
+    return r;
+}
+static void EnablePrivilege(const wchar_t* name) {
+    HANDLE tok;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) return;
+    TOKEN_PRIVILEGES tp{}; tp.PrivilegeCount = 1; tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    if (LookupPrivilegeValueW(nullptr, name, &tp.Privileges[0].Luid))
+        AdjustTokenPrivileges(tok, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+    CloseHandle(tok);
+}
+static std::wstring WinDir() {
+    wchar_t b[MAX_PATH]; GetWindowsDirectoryW(b, MAX_PATH); return b;
+}
+
+// \Device\HarddiskVolumeN\... -> C:\...
+static std::wstring DeviceToDos(const std::wstring& dev) {
+    static std::vector<std::pair<std::wstring, std::wstring>> map;
+    if (map.empty()) {
+        wchar_t drives[512];
+        if (GetLogicalDriveStringsW(511, drives)) {
+            for (wchar_t* d = drives; *d; d += wcslen(d) + 1) {
+                wchar_t letter[3] = { d[0], L':', 0 }, target[512];
+                if (QueryDosDeviceW(letter, target, 512)) map.push_back({ std::wstring(target) + L"\\", std::wstring(letter) + L"\\" });
+            }
+        }
+    }
+    for (auto& m : map)
+        if (_wcsnicmp(dev.c_str(), m.first.c_str(), m.first.size()) == 0) return m.second + dev.substr(m.first.size());
+    return dev;
+}
+
+static std::wstring ProcPath(DWORD pid) {
+    std::wstring r;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (h) {
+        wchar_t b[1024]; DWORD n = 1024;
+        if (QueryFullProcessImageNameW(h, 0, b, &n)) r = b;
+        CloseHandle(h);
+    }
+    return r;
+}
+static std::map<DWORD, std::wstring> ProcessList() {
+    std::map<DWORD, std::wstring> m;
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (s == INVALID_HANDLE_VALUE) return m;
+    PROCESSENTRY32W pe{ sizeof(pe) };
+    if (Process32FirstW(s, &pe)) do m[pe.th32ProcessID] = pe.szExeFile; while (Process32NextW(s, &pe));
+    CloseHandle(s);
+    return m;
+}
+
+// ───────────────────────────── firma Authenticode ─────────────────────────────
+
+enum SigState { SIG_TRUSTED, SIG_UNTRUSTED, SIG_NONE, SIG_ERROR };
+
+static LONG VerifyEmbedded(const wchar_t* path) {
+    WINTRUST_FILE_INFO fi{}; fi.cbStruct = sizeof(fi); fi.pcwszFilePath = path;
+    WINTRUST_DATA wd{}; wd.cbStruct = sizeof(wd);
+    wd.dwUIChoice = WTD_UI_NONE; wd.fdwRevocationChecks = WTD_REVOKE_NONE;
+    wd.dwUnionChoice = WTD_CHOICE_FILE; wd.pFile = &fi;
+    wd.dwStateAction = WTD_STATEACTION_VERIFY; wd.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
+    GUID g = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    LONG r = WinVerifyTrust((HWND)INVALID_HANDLE_VALUE, &g, &wd);
+    wd.dwStateAction = WTD_STATEACTION_CLOSE;
+    WinVerifyTrust((HWND)INVALID_HANDLE_VALUE, &g, &wd);
+    return r;
+}
+static bool VerifyCatalogAlg(const wchar_t* path, HANDLE file, const wchar_t* alg) {
+    HCATADMIN adm = nullptr;
+    if (!CryptCATAdminAcquireContext2(&adm, nullptr, alg, nullptr, 0)) return false;
+    bool ok = false;
+    DWORD cb = 0;
+    SetFilePointer(file, 0, nullptr, FILE_BEGIN);
+    CryptCATAdminCalcHashFromFileHandle2(adm, file, &cb, nullptr, 0);
+    std::vector<BYTE> hash(cb);
+    if (cb && CryptCATAdminCalcHashFromFileHandle2(adm, file, &cb, hash.data(), 0)) {
+        HCATINFO ci = CryptCATAdminEnumCatalogFromHash(adm, hash.data(), cb, 0, nullptr);
+        if (ci) {
+            CATALOG_INFO info{}; info.cbStruct = sizeof(info);
+            if (CryptCATCatalogInfoFromContext(ci, &info, 0)) {
+                std::wstring tag;
+                for (DWORD i = 0; i < cb; i++) tag += F(L"%02X", hash[i]);
+                WINTRUST_CATALOG_INFO wci{}; wci.cbStruct = sizeof(wci);
+                wci.pcwszCatalogFilePath = info.wszCatalogFile;
+                wci.pcwszMemberFilePath = path; wci.pcwszMemberTag = tag.c_str();
+                wci.pbCalculatedFileHash = hash.data(); wci.cbCalculatedFileHash = cb;
+                wci.hCatAdmin = adm;
+                WINTRUST_DATA wd{}; wd.cbStruct = sizeof(wd);
+                wd.dwUIChoice = WTD_UI_NONE; wd.fdwRevocationChecks = WTD_REVOKE_NONE;
+                wd.dwUnionChoice = WTD_CHOICE_CATALOG; wd.pCatalog = &wci;
+                wd.dwStateAction = WTD_STATEACTION_VERIFY; wd.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
+                GUID g = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+                ok = WinVerifyTrust((HWND)INVALID_HANDLE_VALUE, &g, &wd) == ERROR_SUCCESS;
+                wd.dwStateAction = WTD_STATEACTION_CLOSE;
+                WinVerifyTrust((HWND)INVALID_HANDLE_VALUE, &g, &wd);
+            }
+            CryptCATAdminReleaseCatalogContext(adm, ci, 0);
+        }
+    }
+    CryptCATAdminReleaseContext(adm, 0);
+    return ok;
+}
+static SigState FileSig(const std::wstring& path) {
+    static std::map<std::wstring, SigState> cache;
+    std::wstring key = Lower(path);
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+    SigState st;
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) st = SIG_ERROR;
+    else {
+        LONG r = VerifyEmbedded(path.c_str());
+        if (r == ERROR_SUCCESS) st = SIG_TRUSTED;
+        else if (VerifyCatalogAlg(path.c_str(), f, BCRYPT_SHA256_ALGORITHM) || VerifyCatalogAlg(path.c_str(), f, BCRYPT_SHA1_ALGORITHM)) st = SIG_TRUSTED;
+        else if (r == TRUST_E_NOSIGNATURE || r == TRUST_E_SUBJECT_FORM_UNKNOWN || r == TRUST_E_PROVIDER_UNKNOWN) st = SIG_NONE;
+        else st = SIG_UNTRUSTED;
+        CloseHandle(f);
+    }
+    cache[key] = st;
+    return st;
+}
+static const wchar_t* SigText(SigState s) {
+    switch (s) {
+    case SIG_TRUSTED: return L"firmato";
+    case SIG_UNTRUSTED: return L"firma NON valida";
+    case SIG_NONE: return L"NON firmato";
+    default: return L"file non leggibile";
+    }
+}
+
+// ───────────────────────────── target ─────────────────────────────
+
+struct Module { u64 base; u64 size; std::wstring path, name; };
+struct Region { u64 base, allocBase, size; DWORD state, protect, type; };
+
+struct Target {
+    DWORD pid = 0;
+    HANDLE h = nullptr;
+    bool is32 = false;
+    bool jit = false;
+    std::wstring path, dir;
+    std::vector<Module> mods;
+    std::vector<Region> regions;
+
+    bool Read(u64 addr, void* buf, SIZE_T n) const {
+        SIZE_T got = 0;
+        return ReadProcessMemory(h, (LPCVOID)addr, buf, n, &got) && got == n;
+    }
+    const Module* FindModule(u64 addr) const {
+        for (auto& m : mods) if (addr >= m.base && addr < m.base + m.size) return &m;
+        return nullptr;
+    }
+    std::wstring MappedFile(u64 addr) const {
+        wchar_t b[1024];
+        if (GetMappedFileNameW(h, (LPVOID)addr, b, 1024)) return DeviceToDos(b);
+        return L"";
+    }
+};
+
+static bool IsExec(DWORD p) { return (p & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0; }
+static std::wstring ProtText(DWORD p) {
+    switch (p & 0xFF) {
+    case PAGE_EXECUTE: return L"X"; case PAGE_EXECUTE_READ: return L"RX";
+    case PAGE_EXECUTE_READWRITE: return L"RWX"; case PAGE_EXECUTE_WRITECOPY: return L"RWX(wc)";
+    case PAGE_READONLY: return L"R"; case PAGE_READWRITE: return L"RW";
+    case PAGE_WRITECOPY: return L"RW(wc)"; case PAGE_NOACCESS: return L"-";
+    }
+    return F(L"0x%X", p);
+}
+
+static void LoadModules(Target& t) {
+    t.mods.clear();
+    HANDLE s = INVALID_HANDLE_VALUE;
+    for (int i = 0; i < 20 && s == INVALID_HANDLE_VALUE; i++) {
+        s = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, t.pid);
+        if (s == INVALID_HANDLE_VALUE && GetLastError() != ERROR_BAD_LENGTH) break;
+    }
+    if (s == INVALID_HANDLE_VALUE) return;
+    MODULEENTRY32W me{ sizeof(me) };
+    if (Module32FirstW(s, &me)) do {
+        Module m; m.base = (u64)me.modBaseAddr; m.size = me.modBaseSize;
+        std::wstring real = t.MappedFile(m.base);   // file realmente mappato (affidabile anche con WOW64)
+        m.path = real.empty() ? me.szExePath : real;
+        m.name = BaseName(m.path);
+        t.mods.push_back(m);
+    } while (Module32NextW(s, &me));
+    CloseHandle(s);
+
+    static const wchar_t* jitMods[] = { L"clr.dll", L"coreclr.dll", L"clrjit.dll", L"mscorwks.dll", L"mono", L"jvm.dll",
+        L"v8.dll", L"libcef.dll", L"chrome_elf.dll", L"jscript9.dll", L"chakra", L"luajit", L"lua51.dll", L"xul.dll", L"node.dll" };
+    t.jit = false;
+    for (auto& m : t.mods) { std::wstring n = Lower(m.name); for (auto j : jitMods) if (Contains(n, j)) t.jit = true; }
+}
+
+static void LoadRegions(Target& t) {
+    t.regions.clear();
+    SYSTEM_INFO si; GetNativeSystemInfo(&si);
+    u64 addr = 0, maxAddr = (u64)si.lpMaximumApplicationAddress;
+    MEMORY_BASIC_INFORMATION mbi;
+    while (addr < maxAddr && VirtualQueryEx(t.h, (LPCVOID)addr, &mbi, sizeof(mbi)) == sizeof(mbi)) {
+        if (mbi.State == MEM_COMMIT)
+            t.regions.push_back({ (u64)mbi.BaseAddress, (u64)mbi.AllocationBase, (u64)mbi.RegionSize, mbi.State, mbi.Protect, mbi.Type });
+        u64 next = (u64)mbi.BaseAddress + mbi.RegionSize;
+        if (next <= addr) break;
+        addr = next;
+    }
+}
+
+static std::wstring DescribeAddr(const Target& t, u64 addr, SigState* sigOut = nullptr, bool* inModule = nullptr) {
+    const Module* m = t.FindModule(addr);
+    if (inModule) *inModule = m != nullptr;
+    if (m) {
+        SigState s = FileSig(m->path);
+        if (sigOut) *sigOut = s;
+        return F(L"%s+0x%llX [%s]", m->name.c_str(), addr - m->base, SigText(s));
+    }
+    if (sigOut) *sigOut = SIG_NONE;
+    MEMORY_BASIC_INFORMATION mbi{};
+    VirtualQueryEx(t.h, (LPCVOID)addr, &mbi, sizeof(mbi));
+    const wchar_t* type = mbi.Type == MEM_PRIVATE ? L"memoria privata" : mbi.Type == MEM_MAPPED ? L"memoria mappata" : mbi.Type == MEM_IMAGE ? L"immagine non in lista moduli" : L"memoria non valida";
+    return F(L"0x%llX (%s, fuori da ogni modulo)", addr, type);
+}
+
+// ───────────────────────────── 1. moduli caricati ─────────────────────────────
+
+static bool RiskyDir(const std::wstring& lowerPath) {
+    static const wchar_t* bad[] = { L"\\temp\\", L"\\appdata\\", L"\\downloads\\", L"\\desktop\\", L"\\users\\public\\", L"\\programdata\\", L"\\$recycle.bin\\" };
+    for (auto b : bad) if (Contains(lowerPath, b)) return true;
+    return false;
+}
+
+static void CheckModules(Target& t) {
+    std::wstring win = Lower(WinDir()) + L"\\", gameDir = Lower(t.dir) + L"\\";
+    for (auto& m : t.mods) {
+        SigState s = FileSig(m.path);
+        if (s == SIG_TRUSTED) continue;
+        std::wstring lp = Lower(m.path);
+        bool inGame = lp.compare(0, gameDir.size(), gameDir) == 0;
+        bool inWin = lp.compare(0, win.size(), win) == 0;
+        Sev sev;
+        if (_wcsicmp(m.path.c_str(), t.path.c_str()) == 0) sev = S_INFO;   // l'eseguibile del gioco stesso
+        else if (s == SIG_ERROR) sev = S_HIGH;                      // DLL caricata e poi cancellata/nascosta
+        else if (s == SIG_UNTRUSTED) sev = S_HIGH;              // firma rotta = file manomesso
+        else if (RiskyDir(lp) || inWin) sev = S_HIGH;
+        else if (inGame) sev = S_LOW;
+        else sev = S_MEDIUM;
+        Report(sev, L"DLL", F(L"Modulo %s nel processo: %s", SigText(s), m.name.c_str()),
+            F(L"%s  base=0x%llX%s", m.path.c_str(), m.base, inGame ? L"  (cartella del gioco)" : L"  (FUORI dalla cartella del gioco)"));
+    }
+}
+
+// ───────────────────────────── 2. memoria (manual map / shellcode) ─────────────────────────────
+
+static void CheckMemory(Target& t) {
+    int shown = 0, hidden = 0;
+    auto emit = [&](Sev s, const std::wstring& title, const std::wstring& det) {
+        if (shown < 30 || s >= S_HIGH) { Report(s, L"MEMORIA", title, det); shown++; } else hidden++;
+    };
+
+    // per allocazione: protezioni presenti (serve per riconoscere un layout "da PE")
+    struct Alloc { u64 size = 0; bool exec = false, nonExec = false, pe = false; u64 execBase = 0; DWORD execProt = 0; u64 execSize = 0; };
+    std::map<u64, Alloc> privAllocs;
+    std::set<u64> reportedImages;
+
+    for (auto& r : t.regions) {
+        bool exec = IsExec(r.protect);
+        if (r.type == MEM_PRIVATE) {
+            Alloc& a = privAllocs[r.allocBase];
+            a.size += r.size;
+            if (exec) { a.exec = true; a.execSize += r.size; if (!a.execBase) { a.execBase = r.base; a.execProt = r.protect; } }
+            else if (!(r.protect & (PAGE_NOACCESS | PAGE_GUARD))) a.nonExec = true;
+            if (r.base == r.allocBase) {
+                BYTE hdr[0x400];
+                if (t.Read(r.base, hdr, sizeof(hdr)) && hdr[0] == 'M' && hdr[1] == 'Z') {
+                    LONG e = *(LONG*)(hdr + 0x3C);
+                    if (e > 0 && e < 0x3F0 && *(DWORD*)(hdr + e) == IMAGE_NT_SIGNATURE) a.pe = true;
+                }
+            }
+        }
+        else if (r.type == MEM_MAPPED && exec) {
+            emit(S_HIGH, L"Memoria mappata (non immagine) eseguibile", F(L"0x%llX size=0x%llX prot=%s file=%s", r.base, r.size, ProtText(r.protect).c_str(), t.MappedFile(r.base).c_str()));
+        }
+        else if (r.type == MEM_IMAGE) {
+            bool known = false;
+            for (auto& m : t.mods) if (m.base == r.allocBase) { known = true; break; }
+            if (!known && reportedImages.insert(r.allocBase).second) {
+                std::wstring f = t.MappedFile(r.allocBase);
+                SigState s = f.empty() ? SIG_ERROR : FileSig(f);
+                if (s != SIG_TRUSTED)
+                    emit(S_HIGH, L"Immagine PE mappata ma assente dalla lista moduli (modulo nascosto/unlinked)",
+                        F(L"base=0x%llX file=%s [%s]", r.allocBase, f.empty() ? L"<sconosciuto>" : f.c_str(), SigText(s)));
+            }
+        }
+    }
+
+    for (auto& [base, a] : privAllocs) {
+        if (a.pe && a.exec) {
+            emit(S_CRITICAL, L"PE manualmente mappato in memoria privata (header MZ/PE + pagine eseguibili)",
+                F(L"allocazione=0x%llX size=0x%llX", base, a.size));
+        } else if (a.pe) {
+            emit(S_MEDIUM, L"Header PE in memoria privata (payload/DLL in buffer)", F(L"allocazione=0x%llX size=0x%llX", base, a.size));
+        } else if (a.exec && a.nonExec && a.size >= 0x3000) {
+            emit(t.jit ? S_MEDIUM : S_HIGH, L"Allocazione privata con layout da PE (sezioni X + R/RW): tipico manual map con header cancellati",
+                F(L"allocazione=0x%llX size=0x%llX codice=0x%llX (%s, 0x%llX byte)%s", base, a.size, a.execBase, ProtText(a.execProt).c_str(), a.execSize, t.jit ? L"  [runtime JIT presente: possibile falso positivo]" : L""));
+        } else if (a.exec) {
+            emit(t.jit ? S_LOW : S_MEDIUM, L"Memoria privata eseguibile (shellcode / trampolino / JIT)",
+                F(L"0x%llX size=0x%llX prot=%s", a.execBase, a.execSize, ProtText(a.execProt).c_str()));
+        }
+    }
+    if (hidden) Report(S_INFO, L"MEMORIA", F(L"...altre %d regioni sospette di gravità minore non elencate", hidden));
+}
+
+// ───────────────────────────── 3. thread ─────────────────────────────
+
+static void CheckThreads(Target& t) {
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (s == INVALID_HANDLE_VALUE) return;
+    THREADENTRY32 te{ sizeof(te) };
+    if (Thread32First(s, &te)) do {
+        if (te.th32OwnerProcessID != t.pid) continue;
+        HANDLE th = OpenThread(THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+        if (!th) continue;
+        u64 start = 0;
+        if (NtQueryInformationThread(th, ThreadQuerySetWin32Start, &start, sizeof(PVOID), nullptr) >= 0 && start) {
+            if (!t.FindModule(start)) {
+                MEMORY_BASIC_INFORMATION mbi{};
+                VirtualQueryEx(t.h, (LPCVOID)start, &mbi, sizeof(mbi));
+                Sev sev = mbi.Type == MEM_PRIVATE ? (t.jit ? S_HIGH : S_CRITICAL) : S_HIGH;
+                Report(sev, L"THREAD", F(L"Thread %lu con start address fuori da ogni modulo (thread iniettato)", te.th32ThreadID), DescribeAddr(t, start));
+            } else {
+                const Module* m = t.FindModule(start);
+                SigState sg = FileSig(m->path);
+                if (sg != SIG_TRUSTED && Lower(m->path).compare(0, t.dir.size(), Lower(t.dir)) != 0)
+                    Report(S_HIGH, L"THREAD", F(L"Thread %lu avviato da modulo %s esterno al gioco", te.th32ThreadID, SigText(sg)), DescribeAddr(t, start));
+            }
+        }
+        CloseHandle(th);
+    } while (Thread32Next(s, &te));
+    CloseHandle(s);
+}
+
+// ───────────────────────────── 4. integrità del codice (hook / patch) ─────────────────────────────
+
+static bool ReadFileAll(const std::wstring& path, std::vector<BYTE>& out) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz; bool ok = false;
+    if (GetFileSizeEx(f, &sz) && sz.QuadPart > 0 && sz.QuadPart < (1ll << 30)) {
+        out.resize((size_t)sz.QuadPart);
+        DWORD got = 0; size_t off = 0; ok = true;
+        while (off < out.size()) {
+            DWORD chunk = (DWORD)std::min<size_t>(out.size() - off, 1 << 24);
+            if (!ReadFile(f, out.data() + off, chunk, &got, nullptr) || !got) { ok = false; break; }
+            off += got;
+        }
+    }
+    CloseHandle(f);
+    return ok;
+}
+
+// segue jmp/trampolini per capire dove porta un hook
+static u64 FollowJump(const Target& t, u64 a) {
+    for (int i = 0; i < 6; i++) {
+        BYTE b[16];
+        if (!t.Read(a, b, sizeof(b))) break;
+        u64 d = 0;
+        if (b[0] == 0xE9) d = a + 5 + (LONGLONG) * (int*)(b + 1);
+        else if (b[0] == 0xEB) d = a + 2 + (LONGLONG)(signed char)b[1];
+        else if (b[0] == 0xFF && b[1] == 0x25) {
+            if (t.is32) { DWORD p = *(DWORD*)(b + 2), v = 0; if (t.Read(p, &v, 4)) d = v; }
+            else { u64 p = a + 6 + (LONGLONG) * (int*)(b + 2); t.Read(p, &d, 8); }
+        }
+        else if (b[0] == 0x48 && b[1] == 0xB8 && b[10] == 0xFF && b[11] == 0xE0) d = *(u64*)(b + 2);
+        else if (b[0] == 0x49 && b[1] == 0xBB && b[10] == 0x41 && b[11] == 0xFF && b[12] == 0xE3) d = *(u64*)(b + 2);
+        else if (b[0] == 0x68 && b[5] == 0xC3) d = *(DWORD*)(b + 1);
+        else break;
+        if (!d) break;
+        a = d;
+        if (t.FindModule(a)) break;
+    }
+    return a;
+}
+
+struct Diff { DWORD rva, len; };
+
+static void CheckModuleIntegrity(const Target& t, const Module& m, bool isMain) {
+    std::vector<BYTE> file;
+    if (!ReadFileAll(m.path, file) || file.size() < 0x200) return;
+    auto dos = (IMAGE_DOS_HEADER*)file.data();
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || (size_t)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS64) > file.size()) return;
+    auto nt64 = (IMAGE_NT_HEADERS64*)(file.data() + dos->e_lfanew);
+    auto nt32 = (IMAGE_NT_HEADERS32*)nt64;
+    if (nt64->Signature != IMAGE_NT_SIGNATURE) return;
+    bool pe64 = nt64->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+    u64 imageBase = pe64 ? nt64->OptionalHeader.ImageBase : nt32->OptionalHeader.ImageBase;
+    DWORD sizeOfImage = pe64 ? nt64->OptionalHeader.SizeOfImage : nt32->OptionalHeader.SizeOfImage;
+    DWORD sizeOfHeaders = pe64 ? nt64->OptionalHeader.SizeOfHeaders : nt32->OptionalHeader.SizeOfHeaders;
+    IMAGE_DATA_DIRECTORY* dir = pe64 ? nt64->OptionalHeader.DataDirectory : nt32->OptionalHeader.DataDirectory;
+    if (sizeOfImage == 0 || sizeOfImage > (512u << 20)) return;
+    IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt64);
+    WORD nsec = nt64->FileHeader.NumberOfSections;
+    if ((BYTE*)(sec + nsec) > file.data() + file.size()) return;
+
+    // ricostruisce l'immagine come la mapperebbe il loader
+    std::vector<BYTE> img(sizeOfImage, 0);
+    memcpy(img.data(), file.data(), std::min<size_t>({ sizeOfHeaders, file.size(), img.size() }));
+    for (WORD i = 0; i < nsec; i++) {
+        u64 va = sec[i].VirtualAddress, raw = sec[i].PointerToRawData, rs = sec[i].SizeOfRawData;
+        if (!rs || va >= img.size() || raw >= file.size()) continue;
+        rs = std::min<u64>({ rs, img.size() - va, file.size() - raw });
+        memcpy(img.data() + va, file.data() + raw, (size_t)rs);
+    }
+    // relocation
+    u64 delta = m.base - imageBase;
+    IMAGE_DATA_DIRECTORY rd = dir[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+    if (delta && rd.VirtualAddress && rd.Size && (u64)rd.VirtualAddress + rd.Size <= img.size()) {
+        DWORD off = 0;
+        while (off + 8 <= rd.Size) {
+            auto blk = (IMAGE_BASE_RELOCATION*)(img.data() + rd.VirtualAddress + off);
+            if (blk->SizeOfBlock < 8 || off + blk->SizeOfBlock > rd.Size) break;
+            WORD* e = (WORD*)(blk + 1);
+            DWORD n = (blk->SizeOfBlock - 8) / 2;
+            for (DWORD i = 0; i < n; i++) {
+                u64 at = (u64)blk->VirtualAddress + (e[i] & 0xFFF);
+                int type = e[i] >> 12;
+                if (type == IMAGE_REL_BASED_DIR64 && at + 8 <= img.size()) *(u64*)(img.data() + at) += delta;
+                else if (type == IMAGE_REL_BASED_HIGHLOW && at + 4 <= img.size()) *(DWORD*)(img.data() + at) += (DWORD)delta;
+            }
+            off += blk->SizeOfBlock;
+        }
+    }
+    // export -> nomi simbolici
+    std::vector<std::pair<DWORD, std::string>> exps;
+    IMAGE_DATA_DIRECTORY ed = dir[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (ed.VirtualAddress && (u64)ed.VirtualAddress + sizeof(IMAGE_EXPORT_DIRECTORY) <= img.size()) {
+        auto ex = (IMAGE_EXPORT_DIRECTORY*)(img.data() + ed.VirtualAddress);
+        u64 sz = img.size();
+        if ((u64)ex->AddressOfFunctions + 4ull * ex->NumberOfFunctions <= sz && (u64)ex->AddressOfNames + 4ull * ex->NumberOfNames <= sz &&
+            (u64)ex->AddressOfNameOrdinals + 2ull * ex->NumberOfNames <= sz) {
+            DWORD* funcs = (DWORD*)(img.data() + ex->AddressOfFunctions);
+            DWORD* names = (DWORD*)(img.data() + ex->AddressOfNames);
+            WORD* ords = (WORD*)(img.data() + ex->AddressOfNameOrdinals);
+            for (DWORD i = 0; i < ex->NumberOfNames; i++) {
+                if (ords[i] >= ex->NumberOfFunctions || names[i] >= sz) continue;
+                const char* nm = (const char*)img.data() + names[i];
+                size_t maxLen = (size_t)(sz - names[i]);
+                exps.push_back({ funcs[ords[i]], std::string(nm, strnlen(nm, std::min<size_t>(maxLen, 96))) });
+            }
+            std::sort(exps.begin(), exps.end());
+        }
+    }
+    auto symbol = [&](DWORD rva) -> std::wstring {
+        auto it = std::upper_bound(exps.begin(), exps.end(), std::make_pair(rva, std::string("\x7f")));
+        if (it == exps.begin()) return L"";
+        --it;
+        if (rva - it->first > 0x2000) return L"";
+        return rva == it->first ? F(L" (%S)", it->second.c_str()) : F(L" (%S+0x%X)", it->second.c_str(), rva - it->first);
+    };
+
+    IMAGE_DATA_DIRECTORY iat = dir[IMAGE_DIRECTORY_ENTRY_IAT];
+    std::vector<Diff> diffs;
+    u64 diffBytes = 0, scanned = 0;
+    std::vector<BYTE> remote(0x1000);
+    for (WORD i = 0; i < nsec; i++) {
+        DWORD ch = sec[i].Characteristics;
+        if (!(ch & IMAGE_SCN_MEM_EXECUTE) || (ch & IMAGE_SCN_MEM_WRITE) || (ch & IMAGE_SCN_MEM_DISCARDABLE)) continue;
+        u64 va = sec[i].VirtualAddress, vs = std::max<DWORD>(sec[i].Misc.VirtualSize, 1);
+        if (va >= img.size()) continue;
+        vs = std::min<u64>(vs, img.size() - va);
+        for (u64 o = 0; o < vs; o += 0x1000) {
+            SIZE_T n = (SIZE_T)std::min<u64>(0x1000, vs - o);
+            if (!t.Read(m.base + va + o, remote.data(), n)) continue;
+            scanned += n;
+            const BYTE* loc = img.data() + va + o;
+            if (memcmp(loc, remote.data(), n) == 0) continue;
+            for (SIZE_T k = 0; k < n; k++) {
+                if (loc[k] == remote[k]) continue;
+                DWORD rva = (DWORD)(va + o + k);
+                if (iat.Size && rva >= iat.VirtualAddress && rva < iat.VirtualAddress + iat.Size) continue;
+                diffBytes++;
+                if (!diffs.empty() && rva <= diffs.back().rva + diffs.back().len + 8) diffs.back().len = rva - diffs.back().rva + 1;
+                else diffs.push_back({ rva, 1 });
+            }
+        }
+    }
+    if (diffs.empty()) return;
+
+    if (diffs.size() > 150 || (scanned && diffBytes * 5 > scanned)) {
+        Report(isMain ? S_LOW : S_MEDIUM, L"INTEGRITA",
+            F(L"%s: codice in memoria molto diverso dal file (%llu byte in %zu zone)", m.name.c_str(), diffBytes, diffs.size()),
+            L"Tipico di packer/protector (VMProtect, Themida, Denuvo) oppure di modulo sostituito (hollowing). Da valutare a mano.");
+        return;
+    }
+    int shown = 0;
+    for (auto& d : diffs) {
+        if (shown++ >= 8) { Report(S_INFO, L"INTEGRITA", F(L"%s: altre %zu zone modificate non elencate", m.name.c_str(), diffs.size() - 8)); break; }
+        u64 addr = m.base + d.rva;
+        BYTE cur[12] = {}, org[12] = {};
+        DWORD n = std::min<DWORD>(d.len, 12);
+        t.Read(addr, cur, n);
+        memcpy(org, img.data() + d.rva, std::min<size_t>(n, img.size() - d.rva));
+        std::wstring sc, so;
+        for (DWORD k = 0; k < n; k++) { sc += F(L"%02X ", cur[k]); so += F(L"%02X ", org[k]); }
+
+        // il primo byte del salto può coincidere con l'originale: si prova anche qualche byte prima
+        u64 dest = addr;
+        for (u64 back = 0; back <= 5 && dest == addr; back++) {
+            u64 d2 = FollowJump(t, addr - back);
+            if (d2 != addr - back) { dest = d2; break; }
+        }
+        Sev sev = S_HIGH;
+        std::wstring where = L"patch dei byte (nessun salto riconosciuto)";
+        if (dest != addr) {
+            SigState ds; bool inMod;
+            std::wstring dd = DescribeAddr(t, dest, &ds, &inMod);
+            where = L"HOOK -> " + dd;
+            if (!inMod) sev = S_CRITICAL;
+            else if (ds == SIG_TRUSTED) sev = S_LOW;      // overlay legittimi (Steam, Discord, driver GPU...)
+            else sev = S_HIGH;
+        }
+        Report(sev, L"INTEGRITA", F(L"Codice modificato in %s+0x%X%s", m.name.c_str(), d.rva, symbol(d.rva).c_str()),
+            F(L"%u byte | ora: %s| originale: %s| %s", d.len, sc.c_str(), so.c_str(), where.c_str()));
+    }
+}
+
+static void CheckIntegrity(Target& t) {
+    for (auto& m : t.mods) CheckModuleIntegrity(t, m, _wcsicmp(m.path.c_str(), t.path.c_str()) == 0);
+}
+
+// ───────────────────────────── 5. handle esterni (cheat external) ─────────────────────────────
+
+static std::wstring AccessText(ULONG a) {
+    std::wstring s;
+    if (a & PROCESS_VM_READ) s += L"VM_READ ";
+    if (a & PROCESS_VM_WRITE) s += L"VM_WRITE ";
+    if (a & PROCESS_VM_OPERATION) s += L"VM_OPERATION ";
+    if (a & PROCESS_CREATE_THREAD) s += L"CREATE_THREAD ";
+    if (a & PROCESS_DUP_HANDLE) s += L"DUP_HANDLE ";
+    if (a & PROCESS_SUSPEND_RESUME) s += L"SUSPEND_RESUME ";
+    return s;
+}
+
+static void CheckHandles(Target& t) {
+    std::vector<BYTE> buf;
+    if (!QuerySystem(SysExtendedHandleInfo, buf)) { Report(S_INFO, L"HANDLE", L"Impossibile enumerare gli handle di sistema"); return; }
+    HINFO* hi = (HINFO*)buf.data();
+    DWORD self = GetCurrentProcessId();
+    PVOID object = nullptr; USHORT typeIdx = 0; bool found = false;
+    for (ULONG_PTR i = 0; i < hi->Count; i++) {
+        HENTRY& e = hi->Handles[i];
+        if (e.Pid == self && e.Handle == (ULONG_PTR)t.h) { object = e.Object; typeIdx = e.TypeIndex; found = true; break; }
+    }
+    if (!found) return;
+
+    std::map<DWORD, ULONG> owners;
+    std::map<DWORD, HANDLE> dupSrc;
+    for (ULONG_PTR i = 0; i < hi->Count; i++) {
+        HENTRY& e = hi->Handles[i];
+        DWORD pid = (DWORD)e.Pid;
+        if (e.TypeIndex != typeIdx || pid == self || pid == t.pid || pid == 4 || pid == 0) continue;
+        const ULONG danger = PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_CREATE_THREAD | PROCESS_DUP_HANDLE;
+        if (!(e.Access & danger)) continue;
+        bool match = false;
+        if (object) match = e.Object == object;
+        else {
+            // indirizzi kernel nascosti (non admin): si duplica l'handle e si confronta il PID
+            auto it = dupSrc.find(pid);
+            if (it == dupSrc.end()) it = dupSrc.insert({ pid, OpenProcess(PROCESS_DUP_HANDLE, FALSE, pid) }).first;
+            HANDLE dup = nullptr;
+            if (it->second && DuplicateHandle(it->second, (HANDLE)e.Handle, GetCurrentProcess(), &dup, PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0)) {
+                match = GetProcessId(dup) == t.pid;
+                CloseHandle(dup);
+            }
+        }
+        if (match) owners[pid] |= e.Access;
+    }
+    for (auto& d : dupSrc) if (d.second) CloseHandle(d.second);
+
+    auto procs = ProcessList();
+    std::wstring win = Lower(WinDir()) + L"\\";
+    for (auto& [pid, access] : owners) {
+        std::wstring path = ProcPath(pid), name = procs.count(pid) ? procs[pid] : L"<sconosciuto>";
+        bool writer = (access & (PROCESS_VM_WRITE | PROCESS_CREATE_THREAD | PROCESS_VM_OPERATION)) != 0;
+        if (path.empty()) {
+            static const wchar_t* sysProt[] = { L"csrss.exe", L"lsass.exe", L"services.exe", L"smss.exe", L"wininit.exe", L"msmpeng.exe", L"system", L"registry", L"memory compression" };
+            bool sys = false; for (auto s : sysProt) if (_wcsicmp(name.c_str(), s) == 0) sys = true;
+            if (!sys) Report(g_elevated ? S_MEDIUM : S_LOW, L"HANDLE", F(L"Processo non ispezionabile con handle sul processo: %s (pid %lu)", name.c_str(), pid),
+                AccessText(access) + (g_elevated ? L"" : L"| riesegui come amministratore per identificarlo"));
+            continue;
+        }
+        SigState s = FileSig(path);
+        std::wstring lp = Lower(path);
+        if (s == SIG_TRUSTED && lp.compare(0, win.size(), win) == 0) continue;   // componenti di Windows
+        Sev sev = s == SIG_TRUSTED ? (writer ? S_LOW : S_INFO) : (writer ? S_CRITICAL : S_HIGH);
+        Report(sev, L"HANDLE", F(L"%s (pid %lu, %s) ha un handle aperto sul processo", name.c_str(), pid, SigText(s)),
+            F(L"%s| diritti: %s", path.c_str(), AccessText(access).c_str()));
+    }
+}
+
+// ───────────────────────────── 6. overlay / debugger / tool noti ─────────────────────────────
+
+struct WinPick { DWORD pid; std::vector<RECT> rects; };
+static BOOL CALLBACK PickMain(HWND w, LPARAM lp) {
+    WinPick* p = (WinPick*)lp; DWORD pid = 0;
+    GetWindowThreadProcessId(w, &pid);
+    if (pid != p->pid || !IsWindowVisible(w) || IsIconic(w)) return TRUE;
+    RECT r; GetWindowRect(w, &r);
+    if (r.right - r.left >= 200 && r.bottom - r.top >= 150) p->rects.push_back(r);     // tutte le finestre "vere" del gioco
+    return TRUE;
+}
+struct OvCtx { Target* t; std::vector<RECT>* games; std::map<DWORD, std::wstring>* procs; };
+static BOOL CALLBACK FindOverlays(HWND w, LPARAM lp) {
+    OvCtx* c = (OvCtx*)lp; DWORD pid = 0;
+    GetWindowThreadProcessId(w, &pid);
+    if (pid == c->t->pid || pid == GetCurrentProcessId() || !IsWindowVisible(w) || IsIconic(w)) return TRUE;
+    LONG ex = GetWindowLongW(w, GWL_EXSTYLE);
+    if (!(ex & WS_EX_LAYERED) || !(ex & (WS_EX_TRANSPARENT | WS_EX_TOPMOST))) return TRUE;
+    DWORD cloaked = 0;
+    DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+    if (cloaked) return TRUE;
+    RECT r, in; GetWindowRect(w, &r);
+    bool covers = false;        // copre almeno metà di una finestra del gioco
+    for (auto& g : *c->games) {
+        if (!IntersectRect(&in, &r, &g)) continue;
+        LONGLONG a = (LONGLONG)(in.right - in.left) * (in.bottom - in.top), ga = (LONGLONG)(g.right - g.left) * (g.bottom - g.top);
+        if (a * 2 >= ga) { covers = true; break; }
+    }
+    if (!covers) return TRUE;
+    std::wstring path = ProcPath(pid), name = c->procs->count(pid) ? (*c->procs)[pid] : L"?";
+    SigState s = path.empty() ? SIG_ERROR : FileSig(path);
+    if (s == SIG_TRUSTED && Lower(path).compare(0, WinDir().size(), Lower(WinDir())) == 0) return TRUE;
+    wchar_t title[128] = L"", cls[128] = L"";
+    GetWindowTextW(w, title, 128); GetClassNameW(w, cls, 128);
+    bool clickThrough = (ex & WS_EX_TRANSPARENT) != 0;
+    Sev sev = s == SIG_TRUSTED ? S_LOW : (clickThrough ? S_HIGH : S_MEDIUM);
+    Report(sev, L"OVERLAY", F(L"Finestra overlay sopra il gioco da %s (pid %lu, %s)", name.c_str(), pid, SigText(s)),
+        F(L"titolo=\"%s\" classe=\"%s\"%s%s | %s", title, cls, (ex & WS_EX_TOPMOST) ? L" TOPMOST" : L"", clickThrough ? L" CLICK-THROUGH" : L"", path.c_str()));
+    return TRUE;
+}
+static void CheckOverlays(Target& t) {
+    WinPick p{ t.pid, {} };
+    EnumWindows(PickMain, (LPARAM)&p);
+    if (p.rects.empty()) return;
+    auto procs = ProcessList();
+    OvCtx c{ &t, &p.rects, &procs };
+    EnumWindows(FindOverlays, (LPARAM)&c);
+}
+
+static void CheckDebugger(Target& t) {
+    BOOL dbg = FALSE;
+    if (CheckRemoteDebuggerPresent(t.h, &dbg) && dbg) Report(S_HIGH, L"DEBUG", L"Un debugger è agganciato al processo del gioco");
+}
+
+static BOOL CALLBACK ToolWindows(HWND w, LPARAM) {
+    if (!IsWindowVisible(w)) return TRUE;
+    wchar_t title[256] = L"";
+    GetWindowTextW(w, title, 256);
+    std::wstring tl = Lower(title);
+    static const wchar_t* bad[] = { L"cheat engine", L"x64dbg", L"x32dbg", L"process hacker", L"system informer", L"reclass", L"extreme injector",
+        L"xenos", L"ksdumper", L"dll injector", L"scylla", L"ollydbg", L"cheat table" };
+    for (auto b : bad) if (Contains(tl, b)) {
+        DWORD pid = 0; GetWindowThreadProcessId(w, &pid);
+        Report(S_MEDIUM, L"TOOL", F(L"Finestra di tool noto: \"%s\" (pid %lu)", title, pid), ProcPath(pid));
+        break;
+    }
+    return TRUE;
+}
+static void CheckTools() {
+    static const wchar_t* bad[] = { L"cheatengine", L"cheat engine", L"x64dbg", L"x32dbg", L"ollydbg", L"processhacker", L"systeminformer", L"reclass",
+        L"dnspy", L"ksdumper", L"extreme injector", L"extremeinjector", L"xenos", L"httpdebugger", L"scylla", L"ida64", L"idaq", L"windbg", L"kdmapper", L"guidedhacking" };
+    for (auto& [pid, name] : ProcessList()) {
+        std::wstring n = Lower(name);
+        for (auto b : bad) if (Contains(n, b)) { Report(S_MEDIUM, L"TOOL", F(L"Processo di tool noto in esecuzione: %s (pid %lu)", name.c_str(), pid), ProcPath(pid)); break; }
+    }
+    EnumWindows(ToolWindows, 0);
+}
+
+// ───────────────────────────── 7. kernel: integrità, driver ─────────────────────────────
+
+static void CheckKernelPosture() {
+    struct { ULONG Length; ULONG Options; } ci{ 8, 0 };
+    if (NtQuerySystemInformation(SysCodeIntegrityInfo, &ci, sizeof(ci), nullptr) >= 0) {
+        ULONG o = ci.Options;
+        if (!(o & 0x01)) Report(S_CRITICAL, L"KERNEL", L"Driver Signature Enforcement DISATTIVATO (si può caricare qualsiasi driver)", F(L"CodeIntegrityOptions=0x%X", o));
+        if (o & 0x02) Report(S_CRITICAL, L"KERNEL", L"Test Signing ATTIVO (driver autofirmati caricabili)", F(L"CodeIntegrityOptions=0x%X", o));
+        if (o & 0x80) Report(S_HIGH, L"KERNEL", L"Code Integrity in debug mode", F(L"CodeIntegrityOptions=0x%X", o));
+        if (o & 0x400) Report(S_INFO, L"KERNEL", L"HVCI (Memory Integrity) attivo: i mapper di driver non firmati sono bloccati");
+        else Report(S_LOW, L"KERNEL", L"HVCI (Memory Integrity) NON attivo: i driver manual-mapped (kdmapper e simili) sono possibili", F(L"CodeIntegrityOptions=0x%X", o));
+    }
+    struct { BOOLEAN Enabled; BOOLEAN NotPresent; } kd{};
+    if (NtQuerySystemInformation(SysKernelDebuggerInfo, &kd, sizeof(kd), nullptr) >= 0 && kd.Enabled)
+        Report(S_HIGH, L"KERNEL", L"Kernel debugger abilitato", kd.NotPresent ? L"abilitato ma non collegato" : L"debugger COLLEGATO");
+}
+
+static const wchar_t* kVulnDrivers[] = {
+    L"iqvw64e.sys", L"iqvw64.sys", L"capcom.sys", L"gdrv.sys", L"dbk64.sys", L"dbk32.sys", L"kprocesshacker.sys", L"rtcore64.sys", L"rtcore32.sys",
+    L"winring0x64.sys", L"winring0.sys", L"winio64.sys", L"eneio64.sys", L"ene.sys", L"mhyprot2.sys", L"mhyprot3.sys", L"inpoutx64.sys", L"phymemx64.sys",
+    L"physmem.sys", L"atillk64.sys", L"asrdrv101.sys", L"asrdrv102.sys", L"asrdrv103.sys", L"asrdrv104.sys", L"asrdrv106.sys", L"glckio2.sys", L"speedfan.sys",
+    L"aswarpot.sys", L"dbutil_2_3.sys", L"dbutildrv2.sys", L"msio64.sys", L"hw64.sys", L"bs_def64.sys", L"asupio64.sys", L"asio.sys", L"asio2.sys", L"asio3.sys",
+    L"zam64.sys", L"zamguard64.sys", L"viragt64.sys", L"echo_driver.sys", L"gmer64.sys", L"ksdumper.sys", L"blackbonedrv10.sys", L"nvoclock.sys",
+    L"cpuz141.sys", L"lha.sys", L"amifldrv64.sys", L"directio64.sys", L"hwrwdrv.sys", L"pcdsrvc_x64.pkms", L"nicm.sys", L"vboxdrv.sys_old", L"procexp152.sys",
+};
+static bool IsVulnDriver(const std::wstring& lowerName) {
+    for (auto v : kVulnDrivers) if (lowerName == v) return true;
+    return false;
+}
+
+static std::wstring NormalizeDriverPath(const std::wstring& raw) {
+    std::wstring p = raw, win = WinDir(), lp = Lower(raw);
+    if (lp.compare(0, 12, L"\\systemroot\\") == 0) p = win + L"\\" + raw.substr(12);
+    else if (lp.compare(0, 4, L"\\??\\") == 0) p = raw.substr(4);
+    else if (lp.compare(0, 9, L"system32\\") == 0) p = win + L"\\" + raw;
+    else if (lp.compare(0, 9, L"\\windows\\") == 0) p = win.substr(0, 2) + raw;
+    else if (raw.find(L'\\') == std::wstring::npos) p = win + L"\\System32\\drivers\\" + raw;
+    return p;
+}
+
+static void CheckDrivers() {
+    std::vector<BYTE> buf;
+    if (!QuerySystem(SysModuleInformation, buf)) { Report(S_INFO, L"DRIVER", L"Impossibile enumerare i driver caricati"); return; }
+    KMODULES* km = (KMODULES*)buf.data();
+    int total = 0, bad = 0;
+    for (ULONG i = 0; i < km->Count; i++) {
+        std::wstring path = NormalizeDriverPath(Wide((const char*)km->Modules[i].FullPathName));
+        std::wstring name = Lower(BaseName(path));
+        if (name.compare(0, 5, L"dump_") == 0) continue;     // driver di crash dump: non hanno file su disco
+        total++;
+        if (IsVulnDriver(name)) {
+            Report(name == L"procexp152.sys" ? S_LOW : S_CRITICAL, L"DRIVER", F(L"Driver vulnerabile/abusabile caricato: %s", name.c_str()),
+                path + L" | usato da mapper (kdmapper ecc.) per ottenere lettura/scrittura kernel"); bad++;
+        }
+        SigState s = FileSig(path);
+        if (s == SIG_ERROR) {
+            if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) { Report(S_HIGH, L"DRIVER", F(L"Driver caricato ma il file non esiste più su disco: %s", name.c_str()), path); bad++; }
+        }
+        else if (s != SIG_TRUSTED) { Report(S_HIGH, L"DRIVER", F(L"Driver kernel %s: %s", SigText(s), name.c_str()), path); bad++; }
+    }
+    Report(S_INFO, L"DRIVER", F(L"%d driver kernel caricati analizzati, %d anomali", total, bad));
+
+    // servizi driver registrati con percorso in cartelle utente (residui tipici dei loader)
+    HKEY root;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services", 0, KEY_READ, &root) != ERROR_SUCCESS) return;
+    wchar_t sub[256];
+    for (DWORD i = 0;; i++) {
+        DWORD n = 256;
+        if (RegEnumKeyExW(root, i, sub, &n, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+        DWORD type = 0, cb = sizeof(type);
+        if (RegGetValueW(root, sub, L"Type", RRF_RT_REG_DWORD, nullptr, &type, &cb) != ERROR_SUCCESS || (type != 1 && type != 2)) continue;
+        wchar_t img[1024]; cb = sizeof(img);
+        if (RegGetValueW(root, sub, L"ImagePath", RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, nullptr, img, &cb) != ERROR_SUCCESS) continue;
+        std::wstring li = Lower(img), bn = BaseName(li);
+        if (RiskyDir(li) || Contains(li, L"\\users\\"))
+            Report(S_HIGH, L"DRIVER", F(L"Servizio driver '%s' punta a una cartella utente", sub), img);
+        else if (IsVulnDriver(bn) && bn != L"procexp152.sys")
+            Report(S_MEDIUM, L"DRIVER", F(L"Servizio registrato per un driver vulnerabile: '%s'", sub), img);
+    }
+    RegCloseKey(root);
+}
+
+// ───────────────────────────── 8. boot / EFI / hypervisor ─────────────────────────────
+
+static bool g_secureBoot = false;
+
+static void CheckBoot() {
+    FIRMWARE_TYPE ft = FirmwareTypeUnknown;
+    GetFirmwareType(&ft);
+    if (ft == FirmwareTypeBios) Report(S_MEDIUM, L"BOOT", L"Avvio Legacy BIOS/CSM: nessun Secure Boot possibile, bootkit non verificabili");
+    struct { BOOLEAN Enabled; BOOLEAN Capable; } sb{};
+    bool known = NtQuerySystemInformation(SysSecureBootInfo, &sb, sizeof(sb), nullptr) >= 0;
+    if (!known) {
+        DWORD v = 0, cb = sizeof(v);
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State", L"UEFISecureBootEnabled", RRF_RT_REG_DWORD, nullptr, &v, &cb) == ERROR_SUCCESS) { sb.Enabled = v != 0; known = true; }
+    }
+    g_secureBoot = known && sb.Enabled;
+    if (g_secureBoot) Report(S_INFO, L"BOOT", L"Secure Boot attivo");
+    else if (ft == FirmwareTypeUefi) Report(S_MEDIUM, L"BOOT", L"Secure Boot DISATTIVATO: cheat EFI / bootkit / mapper pre-boot possono caricarsi senza lasciare tracce in Windows");
+
+    int r[4];
+    __cpuid(r, 1);
+    if (r[2] & (1 << 31)) {
+        __cpuid(r, 0x40000000);
+        char vendor[13] = {}; memcpy(vendor, &r[1], 4); memcpy(vendor + 4, &r[2], 4); memcpy(vendor + 8, &r[3], 4);
+        std::string v = vendor;
+        if (v == "Microsoft Hv") Report(S_INFO, L"HYPERVISOR", L"Hypervisor Microsoft (Hyper-V / VBS) presente");
+        else if (v == "VMwareVMware" || v == "VBoxVBoxVBox" || v == "KVMKVMKVM" || v == "TCGTCGTCGTCG" || v == "XenVMMXenVMM" || v.find("prl") == 0)
+            Report(S_MEDIUM, L"HYPERVISOR", F(L"Il sistema gira in una macchina virtuale (%S)", vendor), L"Una VM permette di leggere la memoria del gioco dall'host senza alcuna traccia nel guest");
+        else Report(S_HIGH, L"HYPERVISOR", F(L"Hypervisor sconosciuto/custom presente: \"%S\"", vendor), L"Possibile hypervisor da cheat (EPT hook, memory hiding)");
+    }
+}
+
+static void ScanEfiDir(const std::wstring& dir, int depth, int& count) {
+    if (depth > 6) return;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((dir + L"*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+        std::wstring full = dir + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { ScanEfiDir(full + L"\\", depth + 1, count); continue; }
+        std::wstring ln = Lower(fd.cFileName);
+        if (ln.size() < 4 || ln.compare(ln.size() - 4, 4, L".efi") != 0) continue;
+        count++;
+        size_t cut = full.find(L"}\\");
+        std::wstring shown = cut == std::wstring::npos ? full : L"ESP:" + full.substr(cut + 1);
+        SigState s = FileSig(full);
+        FILETIME lt; SYSTEMTIME st; FileTimeToLocalFileTime(&fd.ftLastWriteTime, &lt); FileTimeToSystemTime(&lt, &st);
+        std::wstring when = F(L"modificato %04d-%02d-%02d", st.wYear, st.wMonth, st.wDay);
+        if (s == SIG_NONE) Report(g_secureBoot ? S_MEDIUM : S_HIGH, L"EFI", F(L"Binario EFI NON firmato nella partizione di avvio: %s", fd.cFileName),
+            shown + L" | " + when + L" | può essere un loader/mapper EFI (o un bootloader alternativo tipo GRUB/rEFInd)");
+        else if (s == SIG_UNTRUSTED) Report(S_LOW, L"EFI", F(L"Binario EFI con firma non verificabile da Windows: %s", fd.cFileName), shown + L" | " + when + L" | normale per shim/GRUB firmati con la UEFI CA di terze parti");
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+static void CheckEsp() {
+    if (!g_elevated) { Report(S_INFO, L"EFI", L"Scansione della partizione EFI saltata (servono privilegi di amministratore)"); return; }
+    static const GUID espGuid = { 0xc12a7328, 0xf81f, 0x11d2, { 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b } };
+    wchar_t vol[MAX_PATH];
+    HANDLE fv = FindFirstVolumeW(vol, MAX_PATH);
+    if (fv == INVALID_HANDLE_VALUE) return;
+    int esps = 0, files = 0;
+    do {
+        std::wstring v = vol;                       // percorso GUID del volume, con backslash finale
+        std::wstring dev = v.substr(0, v.size() - 1);
+        HANDLE h = CreateFileW(dev.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        PARTITION_INFORMATION_EX pi{}; DWORD ret = 0;
+        bool isEsp = DeviceIoControl(h, IOCTL_DISK_GET_PARTITION_INFO_EX, nullptr, 0, &pi, sizeof(pi), &ret, nullptr) &&
+            pi.PartitionStyle == PARTITION_STYLE_GPT && IsEqualGUID(pi.Gpt.PartitionType, espGuid);
+        CloseHandle(h);
+        if (!isEsp) continue;
+        esps++;
+        ScanEfiDir(v, 0, files);
+    } while (FindNextVolumeW(fv, vol, MAX_PATH));
+    FindVolumeClose(fv);
+    Report(S_INFO, L"EFI", F(L"%d partizione/i EFI analizzate, %d file .efi verificati", esps, files));
+}
+
+// ───────────────────────────── 9. pre-boot dal log TPM (measured boot) ─────────────────────────────
+
+static u64 NowFt() { FILETIME f; GetSystemTimeAsFileTime(&f); return ((u64)f.dwHighDateTime << 32) | f.dwLowDateTime; }
+static u64 BootFt() { return NowFt() - GetTickCount64() * 10000ull; }
+static std::wstring FtText(u64 ft) {
+    FILETIME f{ (DWORD)ft, (DWORD)(ft >> 32) }, l; SYSTEMTIME s;
+    if (!FileTimeToLocalFileTime(&f, &l) || !FileTimeToSystemTime(&l, &s)) return L"?";
+    return F(L"%04d-%02d-%02d %02d:%02d:%02d", s.wYear, s.wMonth, s.wDay, s.wHour, s.wMinute, s.wSecond);
+}
+
+static bool GetTcgLog(std::vector<BYTE>& log, std::wstring& source) {
+    TBS_CONTEXT_PARAMS2 p{}; p.version = TBS_CONTEXT_VERSION_TWO; p.includeTpm12 = 1; p.includeTpm20 = 1;
+    TBS_HCONTEXT ctx = 0;
+    if (Tbsi_Context_Create((PCTBS_CONTEXT_PARAMS)&p, &ctx) == TBS_SUCCESS) {
+        UINT32 sz = 0;
+        Tbsi_Get_TCG_Log(ctx, nullptr, &sz);
+        if (sz) { log.resize(sz); if (Tbsi_Get_TCG_Log(ctx, log.data(), &sz) != TBS_SUCCESS) log.clear(); else log.resize(sz); }
+        Tbsip_Context_Close(ctx);
+        if (!log.empty()) { source = L"TPM (avvio corrente)"; return true; }
+    }
+    // ripiego: file più recente in Logs\MeasuredBoot
+    std::wstring dir = WinDir() + L"\\Logs\\MeasuredBoot\\", best; u64 bestT = 0;
+    WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW((dir + L"*.log").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    do { u64 tm = ((u64)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime; if (tm > bestT) { bestT = tm; best = dir + fd.cFileName; } } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    if (best.empty() || !ReadFileAll(best, log)) return false;
+    source = BaseName(best);
+    return true;
+}
+
+struct EfiPath { std::wstring file; bool usb = false, firmware = false, net = false, cdrom = false; int partition = -1; };
+static EfiPath ParseDevicePath(const BYTE* p, size_t len) {
+    EfiPath r; size_t o = 0;
+    while (o + 4 <= len) {
+        BYTE type = p[o], sub = p[o + 1]; WORD n = *(WORD*)(p + o + 2);
+        if (n < 4 || o + n > len || type == 0x7F) break;
+        if (type == 4 && sub == 4) { std::wstring s((const wchar_t*)(p + o + 4), (n - 4) / 2); r.file += s.c_str(); }
+        else if (type == 4 && sub == 1 && n >= 8) r.partition = *(int*)(p + o + 4);
+        else if (type == 4 && sub == 2) r.cdrom = true;
+        else if (type == 4 && (sub == 6 || sub == 7)) r.firmware = true;
+        else if (type == 3 && (sub == 5 || sub == 0x0F || sub == 0x10)) r.usb = true;
+        else if (type == 3 && (sub == 0x0B || sub == 0x0C || sub == 0x0D || sub == 0x18)) r.net = true;
+        o += n;
+    }
+    return r;
+}
+
+static void CheckMeasuredBoot() {
+    std::vector<BYTE> log; std::wstring source;
+    if (!GetTcgLog(log, source) || log.size() < 64) {
+        Report(S_LOW, L"PREBOOT", L"Nessun log TPM di measured boot disponibile: la catena di pre-boot (EFI) non è verificabile", L"TPM assente/disattivato oppure servono privilegi di amministratore");
+        return;
+    }
+    const BYTE* d = log.data(); size_t n = log.size(), off = 0;
+    std::map<WORD, WORD> algSize = { {0x0004, 20}, {0x000B, 32}, {0x000C, 48}, {0x000D, 64}, {0x0012, 32} };
+    bool agile = false;
+    {   // primo evento: formato SHA1 classico; se è "Spec ID Event03" il resto è crypto-agile
+        DWORD type = *(DWORD*)(d + 4), sz = *(DWORD*)(d + 28);
+        if (32ull + sz > n) return;
+        if (type == 3 && sz >= 28 && memcmp(d + 32, "Spec ID Event03", 15) == 0) {
+            agile = true;
+            DWORD cnt = *(DWORD*)(d + 32 + 24);
+            for (DWORD i = 0; i < cnt && 32 + 28 + (i + 1) * 4ull <= 32ull + sz; i++) {
+                const BYTE* a = d + 32 + 28 + i * 4; algSize[*(WORD*)a] = *(WORD*)(a + 2);
+            }
+            off = 32 + sz;
+        }
+    }
+    int apps = 0, flagged = 0, events = 0;
+    while (off + 16 <= n) {
+        DWORD type = *(DWORD*)(d + off + 4), sz; size_t data;
+        if (agile) {
+            DWORD cnt = *(DWORD*)(d + off + 8); size_t o = off + 12;
+            if (cnt > 16) break;
+            bool ok = true;
+            for (DWORD i = 0; i < cnt; i++) {
+                if (o + 2 > n) { ok = false; break; }
+                auto it = algSize.find(*(WORD*)(d + o));
+                if (it == algSize.end()) { ok = false; break; }
+                o += 2 + it->second;
+            }
+            if (!ok || o + 4 > n) break;
+            sz = *(DWORD*)(d + o); data = o + 4;
+        } else {
+            if (off + 32 > n) break;
+            sz = *(DWORD*)(d + off + 28); data = off + 32;
+        }
+        if (data + sz > n) break;
+        events++;
+        if ((type == 0x80000003 || type == 0x80000004 || type == 0x80000005) && sz >= 32) {
+            u64 plen = *(u64*)(d + data + 24);
+            if (plen <= sz - 32) {
+                EfiPath ep = ParseDevicePath(d + data + 32, (size_t)plen);
+                std::wstring lf = Lower(ep.file);
+                std::wstring origin = ep.usb ? L"USB" : ep.net ? L"rete (PXE)" : ep.cdrom ? L"CD/DVD" : ep.partition >= 0 ? F(L"disco, partizione %d", ep.partition) : ep.firmware ? L"firmware" : L"origine non indicata";
+                if (type == 0x80000003) {
+                    apps++;
+                    auto ends = [&](const wchar_t* s) { size_t l = wcslen(s); return lf.size() >= l && lf.compare(lf.size() - l, l, s) == 0; };
+                    bool ms = ends(L"\\efi\\microsoft\\boot\\bootmgfw.efi") || ends(L"\\efi\\boot\\bootx64.efi") || ends(L"\\windows\\system32\\winload.efi") || ends(L"\\windows\\system32\\winresume.efi") || ends(L"\\efi\\microsoft\\boot\\memtest.efi");
+                    if (ep.usb || ep.net || ep.cdrom) { flagged++; Report(S_HIGH, L"PREBOOT", F(L"Applicazione EFI avviata da supporto esterno prima di Windows: %s", ep.file.empty() ? L"<senza percorso>" : ep.file.c_str()), origin + L" | tipico dei cheat/mapper EFI lanciati da chiavetta (ma anche di un installer o di un live USB)"); }
+                    else if (!ep.file.empty() && !ms) { flagged++; Report(S_HIGH, L"PREBOOT", F(L"Applicazione EFI non Microsoft nella catena di boot: %s", ep.file.c_str()), origin + L" | loader EFI di terze parti (cheat, oppure GRUB/shim/rEFInd in dual boot)"); }
+                    else Report(S_INFO, L"PREBOOT", F(L"Boot app: %s", ep.file.empty() ? L"<interna al firmware>" : ep.file.c_str()), origin);
+                } else if (!ep.file.empty() || ep.usb) {
+                    flagged++;
+                    Report(S_HIGH, L"PREBOOT", F(L"Driver EFI caricato da file prima di Windows: %s", ep.file.empty() ? L"<senza percorso>" : ep.file.c_str()),
+                        origin + (type == 0x80000005 ? L" | driver RUNTIME (resta attivo sotto Windows)" : L" | driver boot-services"));
+                }
+            }
+        }
+        off = data + sz;
+    }
+    Report(S_INFO, L"PREBOOT", F(L"Log TPM analizzato (%s): %d eventi, %d applicazioni EFI, %d anomalie", source.c_str(), events, apps, flagged));
+}
+
+// ───────────────────────────── 10. tracce forensi / anti-forensics ─────────────────────────────
+
+static const wchar_t* kTraceNames[] = { L"cheatengine", L"cheat engine", L"kdmapper", L"x64dbg", L"processhacker", L"systeminformer", L"extreme injector",
+    L"extremeinjector", L"xenos", L"ksdumper", L"reclass", L"injector", L"dnspy", L"httpdebugger", L"scylla", L"kdu.exe", L"drvmap", L"efimapper", L"dsefix", L"gdrv-loader", L"mapper", L"spoofer", L"cheat", L"aimbot", L"wallhack" };
+static bool IsTraceName(const std::wstring& lower) {
+    for (auto b : kTraceNames) if (Contains(lower, b)) return true;
+    return false;
+}
+
+static void CheckServices() {
+    struct Svc { const wchar_t* name; const wchar_t* what; Sev stopped; };
+    static const Svc svcs[] = {
+        { L"SysMain", L"Prefetch/Superfetch", S_HIGH }, { L"EventLog", L"registro eventi", S_HIGH }, { L"PcaSvc", L"Program Compatibility Assistant", S_HIGH },
+        { L"DPS", L"Diagnostic Policy Service", S_MEDIUM }, { L"Schedule", L"Utilità di pianificazione", S_MEDIUM }, { L"bam", L"Background Activity Moderator", S_HIGH },
+        { L"Appinfo", L"Application Information", S_MEDIUM }, { L"DiagTrack", L"telemetria", S_LOW },
+    };
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return;
+    u64 boot = BootFt();
+    for (auto& sv : svcs) {
+        SC_HANDLE s = OpenServiceW(scm, sv.name, SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG);
+        if (!s) { if (GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST) Report(sv.stopped, L"SERVIZI", F(L"Servizio %s (%s) rimosso dal sistema", sv.name, sv.what)); continue; }
+        SERVICE_STATUS_PROCESS sp{}; DWORD need = 0;
+        BYTE cfgBuf[8192]; auto cfg = (QUERY_SERVICE_CONFIGW*)cfgBuf;
+        bool disabled = QueryServiceConfigW(s, cfg, sizeof(cfgBuf), &need) && cfg->dwStartType == SERVICE_DISABLED;
+        if (QueryServiceStatusEx(s, SC_STATUS_PROCESS_INFO, (BYTE*)&sp, sizeof(sp), &need)) {
+            if (sp.dwCurrentState != SERVICE_RUNNING)
+                Report(sv.stopped, L"SERVIZI", F(L"Servizio %s (%s) NON in esecuzione%s", sv.name, sv.what, disabled ? L" e DISABILITATO" : L""), L"Fermare questi servizi impedisce a Windows di registrare cosa è stato eseguito");
+            else if (sp.dwProcessId) {
+                HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, sp.dwProcessId);
+                FILETIME c, e, k, u;
+                if (p && GetProcessTimes(p, &c, &e, &k, &u)) {
+                    u64 ct = ((u64)c.dwHighDateTime << 32) | c.dwLowDateTime;
+                    if (ct > boot + 15ull * 60 * 10000000)
+                        Report(S_MEDIUM, L"SERVIZI", F(L"Servizio %s (%s) riavviato dopo l'avvio del sistema", sv.name, sv.what), F(L"processo creato %s, sistema avviato %s", FtText(ct).c_str(), FtText(boot).c_str()));
+                }
+                if (p) CloseHandle(p);
+            }
+        }
+        CloseServiceHandle(s);
+    }
+    CloseServiceHandle(scm);
+}
+
+static void CheckPrefetch() {
+    DWORD v = 3, cb = sizeof(v);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\\PrefetchParameters", L"EnablePrefetcher", RRF_RT_REG_DWORD, nullptr, &v, &cb) == ERROR_SUCCESS && v == 0)
+        Report(S_HIGH, L"PREFETCH", L"Prefetch disabilitato dal registro (EnablePrefetcher=0)");
+    std::wstring dir = WinDir() + L"\\Prefetch\\";
+    WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW((dir + L"*.pf").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (GetLastError() == ERROR_ACCESS_DENIED || !g_elevated) Report(S_INFO, L"PREFETCH", L"Cartella Prefetch non leggibile (servono privilegi di amministratore)");
+        else Report(S_HIGH, L"PREFETCH", L"Cartella Prefetch vuota: tracce di esecuzione cancellate");
+        return;
+    }
+    int count = 0, readOnly = 0, tools = 0;
+    do {
+        count++;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY) readOnly++;
+        if (IsTraceName(Lower(fd.cFileName)) && tools++ < 12) {
+            u64 tm = ((u64)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime;
+            Report(S_MEDIUM, L"PREFETCH", F(L"Traccia di esecuzione di un tool noto: %s", fd.cFileName), L"ultima esecuzione " + FtText(tm));
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    if (readOnly) Report(S_HIGH, L"PREFETCH", F(L"%d file Prefetch in sola lettura: trucco per impedire l'aggiornamento delle tracce", readOnly));
+    if (count < 15) Report(S_MEDIUM, L"PREFETCH", F(L"Solo %d file in Prefetch: probabile pulizia recente", count));
+    else Report(S_INFO, L"PREFETCH", F(L"%d file Prefetch presenti", count));
+}
+
+static void CheckUsnJournal() {
+    std::wstring vol = L"\\\\.\\" + WinDir().substr(0, 2);
+    HANDLE h = CreateFileW(vol.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) { Report(S_INFO, L"USN", L"USN journal non interrogabile (servono privilegi di amministratore)"); return; }
+    USN_JOURNAL_DATA_V0 jd{}; DWORD ret = 0;
+    if (!DeviceIoControl(h, FSCTL_QUERY_USN_JOURNAL, nullptr, 0, &jd, sizeof(jd), &ret, nullptr)) {
+        DWORD e = GetLastError();
+        if (e == ERROR_JOURNAL_NOT_ACTIVE || e == ERROR_JOURNAL_DELETE_IN_PROGRESS)
+            Report(S_HIGH, L"USN", L"USN journal del disco di sistema ELIMINATO/disattivato: la cronologia dei file è stata cancellata");
+    } else {
+        u64 created = jd.UsnJournalID, boot = BootFt(), now = NowFt();
+        std::wstring when = L"journal creato " + FtText(created);
+        if (created > boot && created < now) Report(S_HIGH, L"USN", L"USN journal ricreato in questa sessione: cronologia dei file cancellata dopo l'avvio", when);
+        else if (created < now && now - created < 48ull * 3600 * 10000000) Report(S_MEDIUM, L"USN", L"USN journal ricreato nelle ultime 48 ore", when);
+        else Report(S_INFO, L"USN", L"USN journal integro", when);
+    }
+    CloseHandle(h);
+}
+
+static std::wstring XmlData(const std::wstring& x, const wchar_t* name) {
+    for (wchar_t q : { L'\'', L'"' }) {
+        std::wstring k = std::wstring(L"Name=") + q + name + q + L">";
+        size_t p = x.find(k);
+        if (p != std::wstring::npos) { p += k.size(); size_t e = x.find(L"</Data>", p); if (e != std::wstring::npos) return x.substr(p, e - p); }
+    }
+    return L"";
+}
+static std::wstring XmlTime(const std::wstring& x) {
+    size_t p = x.find(L"SystemTime=");
+    return p == std::wstring::npos || p + 31 > x.size() ? L"?" : x.substr(p + 12, 19) + L" UTC";
+}
+template <class Fn> static bool QueryEvents(const wchar_t* channel, const std::wstring& query, int max, Fn fn) {
+    EVT_HANDLE q = EvtQuery(nullptr, channel, query.c_str(), EvtQueryChannelPath | EvtQueryReverseDirection);
+    if (!q) return false;
+    EVT_HANDLE ev[16]; DWORD n = 0; int total = 0;
+    while (total < max && EvtNext(q, 16, ev, 3000, 0, &n)) {
+        for (DWORD i = 0; i < n; i++) {
+            if (total++ < max) {
+                DWORD used = 0, props = 0;
+                EvtRender(nullptr, ev[i], EvtRenderEventXml, 0, nullptr, &used, &props);
+                std::wstring xml(used / 2 + 2, 0);
+                if (EvtRender(nullptr, ev[i], EvtRenderEventXml, (DWORD)(xml.size() * 2), &xml[0], &used, &props)) { xml.resize(wcslen(xml.c_str())); fn(xml); }
+            }
+            EvtClose(ev[i]);
+        }
+    }
+    EvtClose(q);
+    return true;
+}
+
+static void CheckEventLogs() {
+    const wchar_t* week = L"TimeCreated[timediff(@SystemTime) <= 604800000]";
+    const wchar_t* month = L"TimeCreated[timediff(@SystemTime) <= 2592000000]";
+    QueryEvents(L"System", F(L"*[System[(EventID=104) and %s]]", week), 5, [](const std::wstring& x) {
+        Report(S_HIGH, L"EVENTLOG", L"Un registro eventi è stato CANCELLATO negli ultimi 7 giorni", XmlTime(x) + L" | canale: " + XmlData(x, L"Channel")); });
+    if (!QueryEvents(L"Security", F(L"*[System[(EventID=1102) and %s]]", week), 5, [](const std::wstring& x) {
+        Report(S_HIGH, L"EVENTLOG", L"Registro Security cancellato negli ultimi 7 giorni", XmlTime(x)); }) && g_elevated)
+        Report(S_LOW, L"EVENTLOG", L"Registro Security non interrogabile");
+
+    // storico dei driver installati: resta anche dopo che il mapper ha scaricato e cancellato il driver
+    int shown = 0; std::set<std::wstring> histSeen;
+    QueryEvents(L"System", F(L"*[System[(EventID=7045) and %s]]", month), 400, [&](const std::wstring& x) {
+        std::wstring img = XmlData(x, L"ImagePath"), svc = XmlData(x, L"ServiceName"), li = Lower(img);
+        if (li.find(L".sys") == std::wstring::npos) return;
+        std::wstring path = NormalizeDriverPath(img), bn = Lower(BaseName(path));
+        bool vuln = IsVulnDriver(bn) && bn != L"procexp152.sys", risky = RiskyDir(li) || Contains(li, L"\\users\\");
+        bool gone = GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES;
+        // un file sparito da Program Files/Windows è quasi sempre un aggiornamento o una disinstallazione
+        bool installed = Contains(li, L"\\program files") || Contains(li, L"\\windows\\") || Contains(li, L"\\systemroot\\");
+        if (!vuln && !risky && (!gone || installed)) return;
+        if (!histSeen.insert(Lower(svc) + L"|" + bn).second) return;      // solo l'evento più recente per driver
+        if (shown++ >= 15) return;
+        Report(vuln || (risky && gone) ? S_HIGH : S_MEDIUM, L"EVENTLOG", F(L"Storico: driver kernel installato come servizio '%s' (%s)", svc.c_str(), BaseName(path).c_str()),
+            XmlTime(x) + L" | " + img + (vuln ? L" | DRIVER VULNERABILE usato dai mapper" : L"") + (risky ? L" | da cartella utente" : L"") + (gone ? L" | file non più presente" : L""));
+    });
+    int ci = 0;
+    QueryEvents(L"Microsoft-Windows-CodeIntegrity/Operational", F(L"*[System[(EventID=3004 or EventID=3077) and %s]]", week), 50, [&](const std::wstring& x) {
+        std::wstring f = XmlData(x, L"FileNameBuffer");
+        if (f.empty()) f = XmlData(x, L"File Name");
+        if (ci++ < 6) Report(S_MEDIUM, L"EVENTLOG", L"Code Integrity ha bloccato il caricamento di un file non firmato", XmlTime(x) + L" | " + DeviceToDos(f));
+    });
+}
+
+static void CheckBam() {
+    HKEY root;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\bam\\State\\UserSettings", 0, KEY_READ, &root) != ERROR_SUCCESS &&
+        RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\bam\\UserSettings", 0, KEY_READ, &root) != ERROR_SUCCESS) {
+        Report(S_INFO, L"BAM", L"Cronologia esecuzioni (BAM) non leggibile (servono privilegi di amministratore)"); return;
+    }
+    u64 boot = BootFt(); int session = 0, low = 0;
+    wchar_t sid[256];
+    for (DWORD i = 0;; i++) {
+        DWORD n = 256;
+        if (RegEnumKeyExW(root, i, sid, &n, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+        HKEY k;
+        if (RegOpenKeyExW(root, sid, 0, KEY_READ, &k) != ERROR_SUCCESS) continue;
+        for (DWORD j = 0;; j++) {
+            wchar_t name[1024]; BYTE data[64]; DWORD nn = 1024, dn = sizeof(data), type = 0;
+            LONG r = RegEnumValueW(k, j, name, &nn, nullptr, &type, data, &dn);
+            if (r == ERROR_NO_MORE_ITEMS) break;
+            if (r != ERROR_SUCCESS || type != REG_BINARY || dn < 8 || _wcsnicmp(name, L"\\Device\\", 8) != 0) continue;
+            u64 ft = *(u64*)data;
+            if (ft < boot) continue;
+            session++;
+            std::wstring path = DeviceToDos(name), lp = Lower(path);
+            bool tool = IsTraceName(Lower(BaseName(path)));
+            if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
+                Report(tool ? S_HIGH : S_MEDIUM, L"BAM", F(L"Eseguito in questa sessione e poi CANCELLATO: %s", BaseName(path).c_str()), path + L" | ultima esecuzione " + FtText(ft));
+            else if (tool) Report(S_MEDIUM, L"BAM", F(L"Tool noto eseguito in questa sessione: %s", BaseName(path).c_str()), path + L" | ultima esecuzione " + FtText(ft));
+            else if (RiskyDir(lp) && FileSig(path) != SIG_TRUSTED && low++ < 15)
+                Report(S_LOW, L"BAM", F(L"Eseguibile non firmato da cartella utente eseguito in questa sessione: %s", BaseName(path).c_str()), path + L" | ultima esecuzione " + FtText(ft));
+        }
+        RegCloseKey(k);
+    }
+    RegCloseKey(root);
+    Report(S_INFO, L"BAM", F(L"%d programmi eseguiti dall'avvio registrati nel BAM", session));
+}
+
+static void CheckSystemPolicies() {
+    DWORD v = 1, cb = sizeof(v);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", L"EnableLUA", RRF_RT_REG_DWORD, nullptr, &v, &cb) == ERROR_SUCCESS && v == 0)
+        Report(S_MEDIUM, L"SISTEMA", L"UAC disabilitato (EnableLUA=0): ogni programma gira già con privilegi elevati");
+    v = 0; cb = sizeof(v);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows Defender\\Real-Time Protection", L"DisableRealtimeMonitoring", RRF_RT_REG_DWORD, nullptr, &v, &cb) == ERROR_SUCCESS && v)
+        Report(S_LOW, L"SISTEMA", L"Protezione in tempo reale di Windows Defender disattivata");
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows Defender\\Exclusions\\Paths", 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        for (DWORD i = 0; i < 12; i++) {
+            wchar_t name[1024]; DWORD nn = 1024;
+            if (RegEnumValueW(k, i, name, &nn, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+            bool named = IsTraceName(Lower(name));
+            Report(named ? S_MEDIUM : S_LOW, L"SISTEMA", named ? L"Esclusione di Windows Defender su una cartella dal nome sospetto" : L"Esclusione di Windows Defender configurata",
+                std::wstring(name) + L" | i loader di cheat chiedono spesso di escludere la propria cartella");
+        }
+        RegCloseKey(k);
+    }
+    // cestino svuotato durante la sessione
+    HANDLE tok;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+        BYTE buf[256]; DWORD len = 0; LPWSTR sidStr = nullptr;
+        if (GetTokenInformation(tok, TokenUser, buf, sizeof(buf), &len) && ConvertSidToStringSidW(((TOKEN_USER*)buf)->User.Sid, &sidStr)) {
+            std::wstring bin = WinDir().substr(0, 3) + L"$Recycle.Bin\\" + sidStr;
+            WIN32_FILE_ATTRIBUTE_DATA fa; SHQUERYRBINFO rb{}; rb.cbSize = sizeof(rb);
+            if (GetFileAttributesExW(bin.c_str(), GetFileExInfoStandard, &fa) && SHQueryRecycleBinW(WinDir().substr(0, 3).c_str(), &rb) == S_OK) {
+                u64 tm = ((u64)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime;
+                if (rb.i64NumItems == 0 && tm > BootFt()) Report(S_LOW, L"SISTEMA", L"Cestino svuotato durante questa sessione", L"ultima modifica " + FtText(tm));
+            }
+            LocalFree(sidStr);
+        }
+        CloseHandle(tok);
+    }
+}
+
+// ───────────────────────────── 11. hardware: dispositivi DMA ─────────────────────────────
+
+// 0 = normale, 1 = vendor Xilinx (FPGA), 2 = ID di default dei firmware DMA
+static int ClassifyPci(const std::wstring& hwLower) {
+    if (!Contains(hwLower, L"ven_10ee")) return 0;
+    return Contains(hwLower, L"dev_0666") ? 2 : 1;
+}
+
+static void CheckDmaDevices() {
+    HDEVINFO di = SetupDiGetClassDevsW(nullptr, L"PCI", nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+    if (di == INVALID_HANDLE_VALUE) return;
+    SP_DEVINFO_DATA dd{}; dd.cbSize = sizeof(dd); int total = 0;
+    for (DWORD i = 0; SetupDiEnumDeviceInfo(di, i, &dd); i++) {
+        wchar_t hw[1024] = L"", desc[256] = L"";
+        SetupDiGetDeviceRegistryPropertyW(di, &dd, SPDRP_HARDWAREID, nullptr, (BYTE*)hw, sizeof(hw) - 4, nullptr);
+        SetupDiGetDeviceRegistryPropertyW(di, &dd, SPDRP_DEVICEDESC, nullptr, (BYTE*)desc, sizeof(desc) - 2, nullptr);
+        total++;
+        int cls = ClassifyPci(Lower(hw));              // Xilinx: il vendor delle schede FPGA usate per il DMA
+        if (!cls) continue;
+        bool def = cls == 2;
+        Report(def ? S_HIGH : S_MEDIUM, L"DMA", def ? L"Scheda FPGA con ID di default dei firmware DMA (pcileech)" : L"Dispositivo PCI con vendor Xilinx (FPGA): possibile scheda DMA",
+            std::wstring(desc) + L" | " + hw);
+    }
+    SetupDiDestroyDeviceInfoList(di);
+    Report(S_INFO, L"DMA", F(L"%d dispositivi PCI analizzati", total), L"Una scheda DMA con firmware che imita un dispositivo reale non è distinguibile da qui");
+}
+
+// ───────────────────────────── 12. DLL scaricate dal processo ─────────────────────────────
+
+static void CheckUnloadedModules(Target& t) {
+    if (t.is32) return;
+    typedef void (NTAPI* GetTrace)(PULONG*, PULONG*, PVOID*);
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    auto fn = (GetTrace)GetProcAddress(ntdll, "RtlGetUnloadEventTraceEx");
+    if (!fn) return;
+    bool sameNtdll = false;       // stesso indirizzo di ntdll nei due processi: le variabili stanno agli stessi indirizzi
+    for (auto& m : t.mods) if (m.base == (u64)ntdll && _wcsicmp(m.name.c_str(), L"ntdll.dll") == 0) sameNtdll = true;
+    if (!sameNtdll) return;
+    PULONG pSize = nullptr, pCount = nullptr; PVOID pTrace = nullptr;
+    fn(&pSize, &pCount, &pTrace);
+    ULONG elemSize = 0, count = 0; u64 arr = 0;
+    if (!t.Read((u64)pSize, &elemSize, 4) || !t.Read((u64)pCount, &count, 4) || !t.Read((u64)pTrace, &arr, 8)) return;
+    if (!arr || elemSize < 0x5C || elemSize > 0x100 || count == 0 || count > 256) return;
+    std::vector<BYTE> buf((size_t)elemSize * count);
+    if (!t.Read(arr, buf.data(), buf.size())) return;
+    std::wstring sys = WinDir() + L"\\System32\\";
+    std::set<std::wstring> seen; int shown = 0;
+    for (ULONG i = 0; i < count; i++) {
+        const BYTE* e = buf.data() + (size_t)i * elemSize;
+        u64 base = *(u64*)e, size = *(u64*)(e + 8);
+        if (!base) continue;
+        wchar_t nm[33] = {}; memcpy(nm, e + 0x1C, 64);
+        std::wstring name = nm, ln = Lower(name);
+        if (name.empty() || !seen.insert(ln).second) continue;
+        bool loaded = false;
+        for (auto& m : t.mods) if (Lower(m.name) == ln) loaded = true;
+        if (loaded) continue;
+        if (GetFileAttributesW((sys + name).c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+        std::wstring inGame = t.dir + L"\\" + name;
+        if (GetFileAttributesW(inGame.c_str()) != INVALID_FILE_ATTRIBUTES && FileSig(inGame) == SIG_TRUSTED) continue;
+        if (shown++ < 15) Report(S_MEDIUM, L"UNLOAD", F(L"DLL caricata e poi scaricata dal processo: %s", name.c_str()),
+            F(L"base=0x%llX size=0x%llX | non è una DLL di System32 né un file firmato del gioco: tipico di un loader che si rimuove dopo l'iniezione", base, size));
+    }
+}
+
+// ───────────────────────────── 13. streamproof e host overlay (NVIDIA / AMD / Discord...) ─────────────────────────────
+
+static const wchar_t* kOverlayHosts[] = {
+    L"nvidia share.exe", L"nvidia overlay.exe", L"nvidia app.exe", L"nvcontainer.exe", L"nvsphelper64.exe", L"nvidia web helper.exe",
+    L"amdrsserv.exe", L"amdrssrcext.exe", L"radeonsoftware.exe", L"amdow.exe", L"amddvr.exe",
+    L"discord.exe", L"discordptb.exe", L"discordcanary.exe", L"medal.exe", L"medalencoder.exe", L"obs64.exe", L"obs32.exe",
+    L"gameoverlayui.exe", L"gameoverlayui64.exe", L"overwolf.exe", L"rtss.exe", L"msiafterburner.exe", L"gamebar.exe", L"gamebarftserver.exe",
+};
+static bool IsOverlayHost(const std::wstring& lowerName) {
+    for (auto h : kOverlayHosts) if (lowerName == h) return true;
+    return false;
+}
+
+struct SpCtx { std::map<DWORD, std::wstring>* procs; };
+static BOOL CALLBACK FindStreamproof(HWND w, LPARAM lp) {
+    SpCtx* c = (SpCtx*)lp; DWORD pid = 0;
+    GetWindowThreadProcessId(w, &pid);
+    if (pid == GetCurrentProcessId() || !IsWindowVisible(w)) return TRUE;
+    wchar_t title[128] = L"", cls[128] = L"";
+    GetWindowTextW(w, title, 128); GetClassNameW(w, cls, 128);
+    DWORD aff = 0;
+    bool excluded = GetWindowDisplayAffinity(w, &aff) && aff != WDA_NONE;
+    bool looksNvidia = Contains(Lower(title), L"nvidia geforce overlay") || _wcsicmp(cls, L"CEF-OSC-WIDGET") == 0;
+    if (!excluded && !looksNvidia) return TRUE;
+    std::wstring path = ProcPath(pid), name = c->procs->count(pid) ? (*c->procs)[pid] : L"?";
+    SigState s = path.empty() ? SIG_ERROR : FileSig(path);
+    bool host = IsOverlayHost(Lower(name));
+    LONG ex = GetWindowLongW(w, GWL_EXSTYLE);
+    std::wstring det = F(L"titolo=\"%s\" classe=\"%s\" affinity=0x%X%s%s%s | %s", title, cls, aff, (ex & WS_EX_LAYERED) ? L" LAYERED" : L"",
+        (ex & WS_EX_TOPMOST) ? L" TOPMOST" : L"", (ex & WS_EX_TRANSPARENT) ? L" CLICK-THROUGH" : L"", path.empty() ? L"<percorso non leggibile>" : path.c_str());
+    if (looksNvidia && !path.empty() && (s != SIG_TRUSTED || !host))
+        Report(S_HIGH, L"STREAMPROOF", F(L"Finestra che imita l'overlay NVIDIA ma appartiene a %s (pid %lu, %s)", name.c_str(), pid, SigText(s)), det);
+    if (!excluded) return TRUE;
+    if (s == SIG_TRUSTED && Lower(path).compare(0, WinDir().size(), Lower(WinDir())) == 0) return TRUE;     // componenti di Windows
+    Sev sev; const wchar_t* why;
+    if (path.empty()) { sev = S_MEDIUM; why = L"processo non ispezionabile"; }
+    else if (s != SIG_TRUSTED) { sev = S_HIGH; why = L"processo non firmato: tipico overlay di cheat invisibile a OBS/Discord/screenshot"; }
+    else if (host) { sev = S_MEDIUM; why = L"host overlay legittimo che di norma NON si nasconde dalla cattura: possibile finestra dirottata (hijack)"; }
+    else { sev = S_LOW; why = L"programma firmato (può essere legittimo, es. password manager)"; }
+    Report(sev, L"STREAMPROOF", F(L"Finestra esclusa dalla cattura schermo (streamproof) di %s (pid %lu, %s)", name.c_str(), pid, SigText(s)), det + L" | " + why);
+    return TRUE;
+}
+static void CheckStreamproofWindows() {
+    auto procs = ProcessList();
+    SpCtx c{ &procs };
+    EnumWindows(FindStreamproof, (LPARAM)&c);
+}
+
+static bool OpenTarget(Target& t);
+// i cheat "streamproof" disegnano dentro un processo overlay legittimo: si cercano codice iniettato e handle esterni su quei processi
+static void CheckOverlayHosts(DWORD gamePid) {
+    int scanned = 0, denied = 0;
+    for (auto& [pid, name] : ProcessList()) {
+        if (!IsOverlayHost(Lower(name)) || pid == gamePid || scanned >= 30) continue;
+        std::wstring path = ProcPath(pid);
+        if (path.empty()) { denied++; continue; }
+        SigState s = FileSig(path);
+        if (s != SIG_TRUSTED) Report(S_HIGH, L"OVERLAYHOST", F(L"Processo con nome di host overlay ma %s: %s (pid %lu)", SigText(s), name.c_str(), pid), path);
+        Target t; t.pid = pid;
+        if (!OpenTarget(t)) { denied++; continue; }
+        scanned++;
+        LoadModules(t); LoadRegions(t);
+        g_ctx = F(L"[%s pid %lu] ", name.c_str(), pid);
+        g_minSev = S_HIGH;
+        std::wstring hostDir = Lower(t.dir) + L"\\";
+        for (auto& m : t.mods) {
+            // le librerie non firmate nella cartella di installazione dell'host (es. Qt di AMD) sono normali
+            if (Lower(m.path).compare(0, hostDir.size(), hostDir) == 0) continue;
+            SigState ms = FileSig(m.path);
+            if (ms != SIG_TRUSTED) Report(S_HIGH, L"OVERLAYHOST", F(L"Modulo %s caricato nell'host overlay: %s", SigText(ms), m.name.c_str()), m.path);
+        }
+        CheckMemory(t);
+        CheckThreads(t);
+        CheckHandles(t);
+        g_ctx.clear(); g_minSev = S_INFO;
+        CloseHandle(t.h);
+    }
+    Report(S_INFO, L"OVERLAYHOST", F(L"%d processi host overlay analizzati, %d non accessibili", scanned, denied),
+        denied && !g_elevated ? L"riesegui come amministratore per analizzarli tutti" : L"");
+}
+
+// ───────────────────────────── 14. invio cifrato del report ─────────────────────────────
+// Schema: ECDH P-256 effimero verso la chiave pubblica del server + AES-256-GCM.
+// Nel client non c'è nessun segreto: solo il server (chiave privata) può decifrare.
+
+static bool HexToBytes(const char* hex, std::vector<BYTE>& out) {
+    size_t n = strlen(hex);
+    if (n % 2) return false;
+    out.resize(n / 2);
+    for (size_t i = 0; i < n / 2; i++) { unsigned v; if (sscanf_s(hex + i * 2, "%2x", &v) != 1) return false; out[i] = (BYTE)v; }
+    return true;
+}
+static std::string BytesToHex(const BYTE* p, size_t n) {
+    std::string s; char b[4];
+    for (size_t i = 0; i < n; i++) { sprintf_s(b, "%02x", p[i]); s += b; }
+    return s;
+}
+static std::string SelfSha256() {
+    wchar_t me[1024]; GetModuleFileNameW(nullptr, me, 1024);
+    std::vector<BYTE> data; BYTE hash[32];
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    if (!ReadFileAll(me, data) || BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) return "";
+    NTSTATUS st = BCryptHash(alg, nullptr, 0, data.data(), (ULONG)data.size(), hash, 32);
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return st >= 0 ? BytesToHex(hash, 32) : "";
+}
+
+static bool EncryptForServer(const std::string& plain, std::vector<BYTE>& out) {
+    std::vector<BYTE> spub;
+    if (!HexToBytes(ACS_SERVER_PUBKEY_HEX, spub) || spub.size() != 65 || spub[0] != 4) return false;
+    BCRYPT_ALG_HANDLE ecdh = nullptr, aes = nullptr; BCRYPT_KEY_HANDLE eph = nullptr, srv = nullptr, ak = nullptr; BCRYPT_SECRET_HANDLE sec = nullptr;
+    bool ok = false; ULONG cb = 0;
+    BYTE blob[72], sblob[72], key[32], iv[12], tag[16];
+    do {
+        if (BCryptOpenAlgorithmProvider(&ecdh, BCRYPT_ECDH_P256_ALGORITHM, nullptr, 0) < 0) break;
+        if (BCryptGenerateKeyPair(ecdh, &eph, 256, 0) < 0 || BCryptFinalizeKeyPair(eph, 0) < 0) break;
+        if (BCryptExportKey(eph, nullptr, BCRYPT_ECCPUBLIC_BLOB, blob, sizeof(blob), &cb, 0) < 0 || cb != 72) break;
+        BCRYPT_ECCKEY_BLOB hdr{ BCRYPT_ECDH_PUBLIC_P256_MAGIC, 32 };
+        memcpy(sblob, &hdr, 8); memcpy(sblob + 8, spub.data() + 1, 64);
+        if (BCryptImportKeyPair(ecdh, nullptr, BCRYPT_ECCPUBLIC_BLOB, &srv, sblob, 72, 0) < 0) break;
+        if (BCryptSecretAgreement(eph, srv, &sec, 0) < 0) break;
+
+        out.assign({ 'A', 'C', 'S', '1', 4 });                 // intestazione + chiave pubblica effimera (non compressa)
+        out.insert(out.end(), blob + 8, blob + 72);
+        BYTE info[130]; memcpy(info, out.data() + 4, 65); memcpy(info + 65, spub.data(), 65);
+        BCryptBuffer kb[2] = { { (ULONG)sizeof(BCRYPT_SHA256_ALGORITHM), KDF_HASH_ALGORITHM, (PVOID)BCRYPT_SHA256_ALGORITHM }, { sizeof(info), KDF_SECRET_APPEND, info } };
+        BCryptBufferDesc kd{ BCRYPTBUFFER_VERSION, 2, kb };
+        if (BCryptDeriveKey(sec, BCRYPT_KDF_HASH, &kd, key, 32, &cb, 0) < 0 || cb != 32) break;   // SHA256(Z || ephPub || srvPub)
+
+        if (BCryptOpenAlgorithmProvider(&aes, BCRYPT_AES_ALGORITHM, nullptr, 0) < 0) break;
+        if (BCryptSetProperty(aes, BCRYPT_CHAINING_MODE, (PUCHAR)BCRYPT_CHAIN_MODE_GCM, sizeof(BCRYPT_CHAIN_MODE_GCM), 0) < 0) break;
+        if (BCryptGenerateSymmetricKey(aes, &ak, nullptr, 0, key, 32, 0) < 0) break;
+        if (BCryptGenRandom(nullptr, iv, sizeof(iv), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) break;
+        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO ai; BCRYPT_INIT_AUTH_MODE_INFO(ai);
+        ai.pbNonce = iv; ai.cbNonce = sizeof(iv); ai.pbTag = tag; ai.cbTag = sizeof(tag);
+        std::vector<BYTE> aad(out.begin(), out.end());
+        ai.pbAuthData = aad.data(); ai.cbAuthData = (ULONG)aad.size();
+        std::vector<BYTE> ct(plain.size());
+        if (BCryptEncrypt(ak, (PUCHAR)plain.data(), (ULONG)plain.size(), &ai, nullptr, 0, ct.data(), (ULONG)ct.size(), &cb, 0) < 0) break;
+        out.insert(out.end(), iv, iv + sizeof(iv));
+        out.insert(out.end(), tag, tag + sizeof(tag));
+        out.insert(out.end(), ct.begin(), ct.begin() + cb);
+        ok = true;
+    } while (false);
+    SecureZeroMemory(key, sizeof(key));
+    if (ak) BCryptDestroyKey(ak);
+    if (sec) BCryptDestroySecret(sec);
+    if (srv) BCryptDestroyKey(srv);
+    if (eph) BCryptDestroyKey(eph);
+    if (aes) BCryptCloseAlgorithmProvider(aes, 0);
+    if (ecdh) BCryptCloseAlgorithmProvider(ecdh, 0);
+    return ok;
+}
+
+static bool Http(const std::wstring& url, const wchar_t* verb, const BYTE* body, DWORD len, std::string& resp, DWORD& status, std::wstring& err) {
+    wchar_t host[256] = L"", path[1024] = L"";
+    URL_COMPONENTS uc{}; uc.dwStructSize = sizeof(uc);
+    uc.lpszHostName = host; uc.dwHostNameLength = 256; uc.lpszUrlPath = path; uc.dwUrlPathLength = 1024;
+    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) { err = L"URL non valido"; return false; }
+    bool https = uc.nScheme == INTERNET_SCHEME_HTTPS;
+    std::wstring h = Lower(host);
+    if (!https && h != L"localhost" && h != L"127.0.0.1") { err = L"HTTP in chiaro è consentito solo verso localhost: usa https://"; return false; }
+    HINTERNET s = WinHttpOpen(L"ACScan/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0), c = nullptr, r = nullptr;
+    bool ok = false; status = 0; resp.clear();
+    if (s) {
+        WinHttpSetTimeouts(s, 8000, 8000, 15000, 15000);
+        c = WinHttpConnect(s, host, uc.nPort, 0);
+        if (c) r = WinHttpOpenRequest(c, verb, path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, https ? WINHTTP_FLAG_SECURE : 0);
+        if (r && WinHttpSendRequest(r, L"Content-Type: application/octet-stream\r\n", (DWORD)-1, (LPVOID)body, len, len, 0) && WinHttpReceiveResponse(r, nullptr)) {
+            DWORD sz = sizeof(status);
+            WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &sz, nullptr);
+            char buf[4096]; DWORD got = 0;
+            while (resp.size() < 65536 && WinHttpReadData(r, buf, sizeof(buf), &got) && got) resp.append(buf, got);
+            ok = true;
+        } else err = F(L"connessione fallita (errore %lu)", GetLastError());
+    }
+    if (r) WinHttpCloseHandle(r);
+    if (c) WinHttpCloseHandle(c);
+    if (s) WinHttpCloseHandle(s);
+    return ok;
+}
+
+// ───────────────────────────── main ─────────────────────────────
+
+static DWORD FindTarget(const std::wstring& arg) {
+    wchar_t* end = nullptr;
+    unsigned long pid = wcstoul(arg.c_str(), &end, 10);
+    if (end && *end == 0 && pid) return pid;
+    std::wstring want = Lower(arg);
+    if (want.size() < 4 || want.compare(want.size() - 4, 4, L".exe") != 0) want += L".exe";
+    for (auto& [id, name] : ProcessList()) if (Lower(name) == want) return id;
+    return 0;
+}
+
+static bool OpenTarget(Target& t) {
+    t.h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, t.pid);
+    if (!t.h) return false;
+    BOOL wow = FALSE; IsWow64Process(t.h, &wow); t.is32 = wow != 0;
+    t.path = ProcPath(t.pid); t.dir = DirName(t.path);
+    return true;
+}
+
+static void ScanTarget(Target& t, bool quiet) {
+    if (!quiet) Section(L"Processo: moduli caricati");
+    LoadModules(t); LoadRegions(t);
+    CheckModules(t);
+    CheckUnloadedModules(t);
+    if (!quiet) Section(L"Processo: memoria (manual map / shellcode)");
+    CheckMemory(t);
+    if (!quiet) Section(L"Processo: thread");
+    CheckThreads(t);
+    if (!quiet) Section(L"Processo: integrità del codice (hook / patch)");
+    CheckIntegrity(t);
+    if (!quiet) Section(L"Handle esterni sul processo");
+    CheckHandles(t);
+    if (!quiet) Section(L"Overlay / debugger / tool");
+    CheckOverlays(t); CheckDebugger(t); CheckTools(); CheckStreamproofWindows();
+}
+
+static std::string JsonEsc(const std::wstring& w) {
+    std::string s = Utf8(w), o;
+    for (unsigned char c : s) {
+        if (c == '"') o += "\\\""; else if (c == '\\') o += "\\\\";
+        else if (c == '\n') o += "\\n"; else if (c == '\r') o += "\\r"; else if (c == '\t') o += "\\t";
+        else if (c < 0x20) { char b[8]; sprintf_s(b, "\\u%04x", c); o += b; }
+        else o += (char)c;
+    }
+    return o;
+}
+static std::string BuildJson(const Target* t, const char* verdict, int score, const std::wstring& player, const std::string& nonce) {
+    wchar_t host[256] = L""; DWORD n = 256; GetComputerNameW(host, &n);
+    std::string j = "{\n  \"scanner\": \"ACScan 1.0\",\n  \"scanner_sha256\": \"" + SelfSha256() + "\",\n";
+    j += "  \"timestamp\": " + std::to_string((long long)time(nullptr)) + ",\n";
+    if (!nonce.empty()) j += "  \"nonce\": \"" + nonce + "\",\n";
+    j += "  \"player\": \"" + JsonEsc(player) + "\",\n  \"host\": \"" + JsonEsc(host) + "\",\n";
+    j += std::string("  \"elevated\": ") + (g_elevated ? "true" : "false") + ",\n";
+    if (t) j += "  \"target\": { \"pid\": " + std::to_string(t->pid) + ", \"path\": \"" + JsonEsc(t->path) + "\" },\n";
+    j += std::string("  \"verdict\": \"") + verdict + "\",\n  \"score\": " + std::to_string(score) + ",\n  \"findings\": [\n";
+    for (size_t i = 0; i < g_findings.size(); i++) {
+        auto& x = g_findings[i];
+        j += "    { \"severity\": \"" + JsonEsc(kSevName[x.sev]) + "\", \"category\": \"" + JsonEsc(x.cat) + "\", \"title\": \"" + JsonEsc(x.title) +
+            "\", \"detail\": \"" + JsonEsc(x.detail) + "\" }" + (i + 1 < g_findings.size() ? ",\n" : "\n");
+    }
+    return j + "  ]\n}\n";
+}
+static void WriteJson(const std::wstring& file, const std::string& json) {
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, file.c_str(), L"wb") || !f) { Out(L"Impossibile scrivere il report JSON\n"); return; }
+    fwrite(json.data(), 1, json.size(), f);
+    fclose(f);
+}
+
+// chiede un nonce al server (anti-replay), cifra il report e lo invia
+static bool SendReport(std::wstring api, const Target* t, const char* verdict, int score, const std::wstring& player) {
+    while (!api.empty() && api.back() == L'/') api.pop_back();
+    std::string resp; DWORD status = 0; std::wstring err;
+    if (!Http(api + L"/v1/challenge", L"GET", nullptr, 0, resp, status, err) || status != 200) {
+        Out(L"Invio report FALLITO (challenge): " + (err.empty() ? F(L"HTTP %lu", status) : err) + L"\n"); return false;
+    }
+    std::string nonce; size_t p = resp.find("\"nonce\":\"");
+    if (p != std::string::npos) { p += 9; size_t e = resp.find('"', p); if (e != std::string::npos) nonce = resp.substr(p, e - p); }
+    if (nonce.size() < 16 || nonce.size() > 128 || nonce.find_first_not_of("0123456789abcdef") != std::string::npos) { Out(L"Invio report FALLITO: risposta del server non valida\n"); return false; }
+    std::vector<BYTE> packet;
+    if (!EncryptForServer(BuildJson(t, verdict, score, player, nonce), packet)) { Out(L"Invio report FALLITO: errore di cifratura\n"); return false; }
+    if (!Http(api + L"/v1/report", L"POST", packet.data(), (DWORD)packet.size(), resp, status, err) || status != 200) {
+        Out(L"Invio report FALLITO: " + (err.empty() ? F(L"HTTP %lu", status) : err) + L"\n"); return false;
+    }
+    Out(F(L"Report cifrato inviato al server (%zu byte)\n", packet.size()));
+    return true;
+}
+
+// verifica della logica che non si può provare senza l'hardware/il boot reale (dati sintetici)
+static int RunLogicTests() {
+    int fails = 0;
+    auto check = [&](bool ok, const wchar_t* what) { Out(F(L"  [%s] %s\n", ok ? L"PASS" : L"FAIL", what)); if (!ok) fails++; };
+    check(ClassifyPci(Lower(L"PCI\\VEN_10EE&DEV_0666&SUBSYS_000710EE&REV_02")) == 2, L"DMA: ID di default pcileech -> grave");
+    check(ClassifyPci(Lower(L"PCI\\VEN_10EE&DEV_7024&SUBSYS_000710EE")) == 1, L"DMA: altro dispositivo Xilinx -> sospetto");
+    check(ClassifyPci(Lower(L"PCI\\VEN_8086&DEV_A0F0&SUBSYS_00748086")) == 0, L"DMA: scheda Intel -> ignorata");
+    check(ClassifyPci(Lower(L"PCI\\VEN_10DE&DEV_2684")) == 0, L"DMA: GPU NVIDIA -> ignorata");
+
+    std::vector<BYTE> dp;
+    auto node = [&](BYTE type, BYTE sub, const void* data, size_t n) { dp.push_back(type); dp.push_back(sub); WORD len = (WORD)(n + 4); dp.insert(dp.end(), (BYTE*)&len, (BYTE*)&len + 2); dp.insert(dp.end(), (const BYTE*)data, (const BYTE*)data + n); };
+    BYTE usb[2] = { 3, 0 };
+    const wchar_t file[] = L"\\EFI\\BOOT\\loader.efi";
+    node(3, 5, usb, 2); node(4, 4, file, sizeof(file)); node(0x7F, 0xFF, nullptr, 0);
+    EfiPath ep = ParseDevicePath(dp.data(), dp.size());
+    check(ep.usb && ep.file == L"\\EFI\\BOOT\\loader.efi", L"Pre-boot: device path USB + file riconosciuto");
+    dp.clear();
+    BYTE hd[38] = {}; *(int*)hd = 1;
+    const wchar_t ms[] = L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi";
+    node(4, 1, hd, sizeof(hd)); node(4, 4, ms, sizeof(ms)); node(0x7F, 0xFF, nullptr, 0);
+    ep = ParseDevicePath(dp.data(), dp.size());
+    check(!ep.usb && ep.partition == 1 && ep.file == ms, L"Pre-boot: boot manager Microsoft da disco riconosciuto");
+    BYTE bad[6] = { 4, 4, 0xFF, 0xFF, 0x41, 0 };
+    ep = ParseDevicePath(bad, sizeof(bad));
+    check(ep.file.empty(), L"Pre-boot: device path corrotto non causa letture fuori buffer");
+
+    check(IsVulnDriver(L"iqvw64e.sys") && !IsVulnDriver(L"ntfs.sys"), L"Driver: lista dei driver vulnerabili");
+    check(RiskyDir(L"c:\\users\\x\\appdata\\local\\temp\\a.sys") && !RiskyDir(L"c:\\windows\\system32\\drivers\\a.sys"), L"Percorsi: cartelle a rischio");
+    Out(F(L"%d test falliti\n", fails));
+    return fails ? 1 : 0;
+}
+
+static volatile bool g_stop = false;
+static BOOL WINAPI CtrlHandler(DWORD) { g_stop = true; return TRUE; }
+
+int wmain(int argc, wchar_t** argv) {
+    SetConsoleOutputCP(CP_UTF8);
+    g_con = GetStdHandle(STD_OUTPUT_HANDLE);
+    std::wstring targetArg, jsonFile, api = Wide(ACS_DEFAULT_API), player; int watch = 0; bool help = false;
+    for (int i = 1; i < argc; i++) {
+        std::wstring a = argv[i];
+        if (a == L"--json" && i + 1 < argc) jsonFile = argv[++i];
+        else if (a == L"--api" && i + 1 < argc) api = argv[++i];
+        else if (a == L"--player" && i + 1 < argc) player = argv[++i];
+        else if (a == L"--watch" && i + 1 < argc) watch = _wtoi(argv[++i]);
+        else if (a == L"-h" || a == L"--help" || a == L"/?") help = true;
+        else if (a == L"--selftest") return RunLogicTests();
+        else targetArg = a;
+    }
+    SetConsoleTextAttribute(g_con, 11);
+    Out(L"ACScan 1.0 - scanner anti-cheat (user-mode)\n");
+    SetConsoleTextAttribute(g_con, 7);
+    if (help) {
+        Out(L"\nUso:  acscan.exe [processo.exe | PID] [--json report.json] [--watch secondi]\n\n"
+            L"  senza processo    controlla solo il sistema (kernel, driver, boot, EFI, tool)\n"
+            L"  processo.exe/PID  aggiunge la scansione del processo di gioco\n"
+            L"  --json file       salva il report in JSON\n"
+            L"  --api URL         invia il report cifrato al tuo server (es. https://ac.tuodominio.it)\n"
+            L"  --player ID       identificativo del giocatore incluso nel report (es. licenza/Discord ID)\n"
+            L"  --watch N         riscansiona il processo ogni N secondi finché è vivo (Ctrl+C per uscire)\n\n"
+            L"Codice di uscita: 0 = pulito, 1 = sospetto, 2 = rilevamento grave\n"
+            L"Va eseguito come amministratore per avere tutti i controlli.\n");
+        return 0;
+    }
+    g_elevated = IsElevated();
+    EnablePrivilege(L"SeDebugPrivilege");
+    if (!g_elevated) {
+        SetConsoleTextAttribute(g_con, 14);
+        Out(L"ATTENZIONE: non in esecuzione come amministratore, alcuni controlli saranno limitati o saltati.\n");
+        SetConsoleTextAttribute(g_con, 7);
+    }
+
+    Section(L"Kernel: integrità del codice");
+    CheckKernelPosture();
+    Section(L"Kernel: driver caricati");
+    CheckDrivers();
+    Section(L"Boot / EFI / hypervisor");
+    CheckBoot();
+    CheckEsp();
+    Section(L"Pre-boot: catena EFI dal log TPM");
+    CheckMeasuredBoot();
+    Section(L"Hardware: dispositivi DMA");
+    CheckDmaDevices();
+    Section(L"Tracce forensi / anti-forensics");
+    CheckServices();
+    CheckPrefetch();
+    CheckUsnJournal();
+    CheckEventLogs();
+    CheckBam();
+    CheckSystemPolicies();
+
+    Target t; bool haveTarget = false;
+    if (!targetArg.empty()) {
+        t.pid = FindTarget(targetArg);
+        if (!t.pid && watch > 0) {
+            Out(L"\nIn attesa del processo " + targetArg + L"...\n");
+            SetConsoleCtrlHandler(CtrlHandler, TRUE);
+            while (!g_stop && !(t.pid = FindTarget(targetArg))) Sleep(500);
+            Sleep(2000);
+        }
+        if (!t.pid) Report(S_INFO, L"TARGET", L"Processo non trovato: " + targetArg);
+        else if (!OpenTarget(t)) Report(S_MEDIUM, L"TARGET", F(L"Impossibile aprire il processo %lu (errore %lu)", t.pid, GetLastError()), L"Esegui come amministratore; se il processo è protetto da un altro anti-cheat non è leggibile da user-mode");
+        else {
+            haveTarget = true;
+            Out(F(L"\nTarget: %s (pid %lu, %s)\n", t.path.c_str(), t.pid, t.is32 ? L"32 bit" : L"64 bit"));
+            ScanTarget(t, false);
+            if (watch > 0) {
+                SetConsoleCtrlHandler(CtrlHandler, TRUE);
+                Out(F(L"\nMonitoraggio continuo ogni %d s (Ctrl+C per terminare); verranno mostrati solo i nuovi rilevamenti.\n", watch));
+                while (!g_stop && WaitForSingleObject(t.h, watch * 1000) == WAIT_TIMEOUT) ScanTarget(t, true);
+            }
+        }
+    } else {
+        Section(L"Tool noti");
+        CheckTools();
+    }
+    Section(L"Streamproof / host overlay (NVIDIA, AMD, Discord...)");
+    CheckStreamproofWindows();
+    CheckOverlayHosts(haveTarget ? t.pid : 0);
+
+    int counts[5] = {}, score = 0;
+    static const int weight[] = { 0, 1, 5, 25, 100 };
+    for (auto& f : g_findings) { counts[f.sev]++; score += weight[f.sev]; }
+    const char* verdict = counts[S_CRITICAL] ? "DETECTED" : counts[S_HIGH] ? "HIGH_RISK" : counts[S_MEDIUM] ? "SUSPICIOUS" : "CLEAN";
+    Section(L"Riepilogo");
+    Out(F(L"CRITICAL=%d  HIGH=%d  MEDIUM=%d  LOW=%d  INFO=%d   punteggio=%d\n", counts[4], counts[3], counts[2], counts[1], counts[0], score));
+    SetConsoleTextAttribute(g_con, counts[S_CRITICAL] ? 13 : counts[S_HIGH] ? 12 : counts[S_MEDIUM] ? 14 : 10);
+    Out(F(L"VERDETTO: %S\n", verdict));
+    SetConsoleTextAttribute(g_con, 7);
+    if (!jsonFile.empty()) { WriteJson(jsonFile, BuildJson(haveTarget ? &t : nullptr, verdict, score, player, "")); Out(L"Report JSON: " + jsonFile + L"\n"); }
+    if (!api.empty()) SendReport(api, haveTarget ? &t : nullptr, verdict, score, player);
+    if (t.h) CloseHandle(t.h);
+    return counts[S_CRITICAL] || counts[S_HIGH] ? 2 : counts[S_MEDIUM] ? 1 : 0;
+}

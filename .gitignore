@@ -1,0 +1,19 @@
+# segreti: NON devono mai finire nel repository
+server/.env
+server/private_key.pem
+*.pem
+
+# dati ricevuti dai giocatori
+server/reports/
+
+# binari e file di build
+*.exe
+*.dll
+*.obj
+*.lib
+*.exp
+*.pdb
+
+# report locali di prova
+acscan/*.json
+acscan/admin_out.txt
