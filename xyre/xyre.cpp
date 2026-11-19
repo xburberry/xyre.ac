@@ -24,6 +24,10 @@
 #include <winhttp.h>
 #include <ncrypt.h>
 #include <fltuser.h>
+#include <cfgmgr32.h>
+#include <initguid.h>       // deve precedere devpkey.h e pciprop.h: fa definire qui le chiavi delle proprietà dei dispositivi
+#include <devpkey.h>
+#include <pciprop.h>
 #include <intrin.h>
 #include "acs_config.h"     // chiave pubblica del server e URL API di default (generato da server/keygen.js)
 #include <cstdio>
@@ -53,6 +57,7 @@
 #pragma comment(lib, "ncrypt.lib")
 #pragma comment(lib, "fltlib.lib")
 #pragma comment(lib, "version.lib")
+#pragma comment(lib, "cfgmgr32.lib")
 
 typedef unsigned long long u64;
 
@@ -1616,30 +1621,133 @@ static void CheckSystemPolicies() {
 
 // ───────────────────────────── 11. hardware: dispositivi DMA ─────────────────────────────
 
-// 0 = normale, 1 = vendor Xilinx (FPGA), 2 = ID di default dei firmware DMA
-static int ClassifyPci(const std::wstring& hwLower) {
-    if (!Contains(hwLower, L"ven_10ee")) return 0;
-    return Contains(hwLower, L"dev_0666") ? 2 : 1;
+// Una scheda DMA è un chip programmabile (FPGA) infilato in uno slot PCIe che legge la memoria del PC e la passa a
+// un secondo computer. Il firmware la fa passare per un dispositivo qualunque (scheda di rete, porta parallela...),
+// spesso con un driver vero che si carica. Non può però cambiare la fisica: il chip ha un suo tipo di collegamento
+// PCIe e di solito non implementa davvero le risorse del dispositivo che imita. È lì che lo si riconosce.
+struct PciInfo {
+    std::wstring hwLower, desc;
+    bool hasClass = false; UINT32 baseClass = 0, subClass = 0;
+    UINT32 maxSpeed = 0, maxWidth = 0, problem = 0;     // velocità: 1 = prima generazione (2,5 GT/s), 2 = seconda, 3 = terza
+    int ioRanges = -1, memRanges = -1;                  // -1 = non rilevabile
+};
+// dispositivi che i firmware DMA imitano spesso, con la generazione PCIe dell'hardware vero
+static const struct { const wchar_t* id; UINT32 maxSpeed; const wchar_t* name; } kOftenEmulated[] = {
+    { L"ven_10ec&dev_8168", 1, L"scheda di rete Realtek RTL8111/8168" }, { L"ven_8086&dev_1533", 1, L"scheda di rete Intel I210" }, { L"ven_8086&dev_1539", 1, L"scheda di rete Intel I211" },
+    { L"ven_9710&dev_9900", 1, L"scheda seriale/parallela MosChip MCS9900" }, { L"ven_9710&dev_9912", 1, L"scheda seriale/parallela MosChip MCS9912" },
+    { L"ven_1c00&dev_3250", 1, L"scheda seriale/parallela WCH CH382" }, { L"ven_125b&dev_9100", 1, L"scheda seriale/parallela ASIX AX99100" },
+};
+// punteggio di sospetto DMA: 0 = normale. Il perché finisce in `why`.
+static int ScoreDmaSuspect(const PciInfo& d, std::wstring& why) {
+    int score = 0;
+    auto add = [&](int pts, const std::wstring& w) { score += pts; why += (why.empty() ? L"" : L"; ") + w; };
+    if (Contains(d.hwLower, L"ven_10ee")) {
+        if (Contains(d.hwLower, L"dev_0666")) add(6, L"identificativo di default dei firmware DMA (pcileech)");
+        else add(3, L"produttore Xilinx: sono i chip FPGA delle schede DMA");
+    } else if (Contains(d.hwLower, L"ven_1172") || Contains(d.hwLower, L"ven_1204")) add(2, L"produttore di chip FPGA (Altera/Lattice)");
+    // classe 07 = porte di comunicazione. Quelle integrate nella scheda madre non sono dispositivi PCI; Intel ne usa una per la gestione remota
+    bool comm = d.hasClass && d.baseClass == 7 && !Contains(d.hwLower, L"ven_8086");
+    if (comm) add(2, d.subClass == 1 ? L"scheda porta parallela aggiuntiva: rarissima su un PC da gioco ed è uno dei dispositivi più imitati dai firmware DMA"
+                                     : L"scheda seriale/di comunicazione aggiuntiva: rara su un PC da gioco e spesso imitata dai firmware DMA");
+    bool mismatch = false;
+    for (auto& k : kOftenEmulated)
+        if (Contains(d.hwLower, k.id) && d.maxSpeed > k.maxSpeed) {
+            mismatch = true;
+            add(3, F(L"dichiara di essere una %s, che è PCIe di prima generazione, ma il suo collegamento è di generazione %u: l'hardware non è quello dichiarato", k.name, d.maxSpeed));
+        }
+    if (comm && !mismatch && d.maxSpeed >= 2) add(2, F(L"collegamento PCIe di generazione %u: le vere schede seriali e parallele sono di prima generazione", d.maxSpeed));
+    if (comm && d.subClass == 1 && d.ioRanges == 0 && d.memRanges >= 0) add(3, L"nessuna porta di I/O assegnata: una vera porta parallela funziona solo attraverso quelle");
+    if (score > 0 && d.problem) add(1, F(L"il driver non funziona (codice %u)", d.problem));
+    return score;
+}
+static Sev DmaSeverity(int score) { return score >= 6 ? S_CRITICAL : score >= 4 ? S_HIGH : score == 3 ? S_MEDIUM : S_LOW; }
+
+static bool DevPropU32(HDEVINFO di, SP_DEVINFO_DATA& dd, const DEVPROPKEY& key, UINT32& v) {
+    DEVPROPTYPE type = 0; BYTE b[16] = {}; DWORD sz = 0;
+    if (!SetupDiGetDevicePropertyW(di, &dd, &key, &type, b, sizeof(b), &sz, 0)) return false;
+    if (type == DEVPROP_TYPE_UINT32) v = *(UINT32*)b; else if (type == DEVPROP_TYPE_UINT16) v = *(UINT16*)b; else if (type == DEVPROP_TYPE_BYTE) v = b[0]; else return false;
+    return true;
+}
+static u64 DevPropTime(HDEVINFO di, SP_DEVINFO_DATA& dd, const DEVPROPKEY& key) {
+    DEVPROPTYPE type = 0; FILETIME ft{}; DWORD sz = 0;
+    if (!SetupDiGetDevicePropertyW(di, &dd, &key, &type, (BYTE*)&ft, sizeof(ft), &sz, 0) || type != DEVPROP_TYPE_FILETIME) return 0;
+    return ((u64)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+}
+static PciInfo ReadPciInfo(HDEVINFO di, SP_DEVINFO_DATA& dd, bool present) {
+    PciInfo d;
+    wchar_t hw[1024] = L"", desc[256] = L"", compat[2048] = {};
+    SetupDiGetDeviceRegistryPropertyW(di, &dd, SPDRP_HARDWAREID, nullptr, (BYTE*)hw, sizeof(hw) - 4, nullptr);
+    SetupDiGetDeviceRegistryPropertyW(di, &dd, SPDRP_DEVICEDESC, nullptr, (BYTE*)desc, sizeof(desc) - 2, nullptr);
+    SetupDiGetDeviceRegistryPropertyW(di, &dd, SPDRP_COMPATIBLEIDS, nullptr, (BYTE*)compat, sizeof(compat) - 4, nullptr);
+    d.hwLower = Lower(hw); d.desc = desc;
+    // la classe è scritta anche negli identificativi compatibili (CC_0701 = classe 07, sottoclasse 01): resta lì anche per i dispositivi rimossi
+    for (const wchar_t* c = compat; *c && !d.hasClass; c += wcslen(c) + 1) {
+        std::wstring lc = Lower(c); size_t p = lc.find(L"&cc_");
+        if (p != std::wstring::npos && lc.size() >= p + 8) { UINT32 v = wcstoul(lc.substr(p + 4, 4).c_str(), nullptr, 16); d.baseClass = v >> 8; d.subClass = v & 0xFF; d.hasClass = true; }
+    }
+    DevPropU32(di, dd, DEVPKEY_PciDevice_MaxLinkSpeed, d.maxSpeed);
+    DevPropU32(di, dd, DEVPKEY_PciDevice_MaxLinkWidth, d.maxWidth);
+    DevPropU32(di, dd, DEVPKEY_Device_ProblemCode, d.problem);
+    if (present) {      // risorse hardware effettivamente assegnate al dispositivo
+        LOG_CONF lc = 0;
+        if (CM_Get_First_Log_Conf(&lc, dd.DevInst, ALLOC_LOG_CONF) == CR_SUCCESS) {
+            d.ioRanges = d.memRanges = 0;
+            RES_DES rd = (RES_DES)lc, next = 0; RESOURCEID type = 0;
+            while (CM_Get_Next_Res_Des(&next, rd, ResType_All, &type, 0) == CR_SUCCESS) {
+                if (type == ResType_IO) d.ioRanges++; else if (type == ResType_Mem || type == ResType_MemLarge) d.memRanges++;
+                if (rd != (RES_DES)lc) CM_Free_Res_Des_Handle(rd);
+                rd = next;
+            }
+            if (rd != (RES_DES)lc) CM_Free_Res_Des_Handle(rd);
+            CM_Free_Log_Conf_Handle(lc);
+        }
+    }
+    return d;
 }
 
 static void CheckDmaDevices() {
+    // 1) dispositivi collegati adesso
+    std::set<std::wstring> presentIds; int total = 0, flagged = 0;
     HDEVINFO di = SetupDiGetClassDevsW(nullptr, L"PCI", nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
-    if (di == INVALID_HANDLE_VALUE) return;
-    SP_DEVINFO_DATA dd{}; dd.cbSize = sizeof(dd); int total = 0;
-    for (DWORD i = 0; SetupDiEnumDeviceInfo(di, i, &dd); i++) {
-        wchar_t hw[1024] = L"", desc[256] = L"";
-        SetupDiGetDeviceRegistryPropertyW(di, &dd, SPDRP_HARDWAREID, nullptr, (BYTE*)hw, sizeof(hw) - 4, nullptr);
-        SetupDiGetDeviceRegistryPropertyW(di, &dd, SPDRP_DEVICEDESC, nullptr, (BYTE*)desc, sizeof(desc) - 2, nullptr);
-        total++;
-        int cls = ClassifyPci(Lower(hw));              // Xilinx: il vendor delle schede FPGA usate per il DMA
-        if (!cls) continue;
-        bool def = cls == 2;
-        Report(def ? S_HIGH : S_MEDIUM, L"DMA", def ? L"Scheda FPGA con ID di default dei firmware DMA (pcileech)" : L"Dispositivo PCI con vendor Xilinx (FPGA): possibile scheda DMA",
-            std::wstring(desc) + L" | " + hw);
+    if (di != INVALID_HANDLE_VALUE) {
+        SP_DEVINFO_DATA dd{}; dd.cbSize = sizeof(dd);
+        for (DWORD i = 0; SetupDiEnumDeviceInfo(di, i, &dd); i++) {
+            wchar_t inst[512] = L""; SetupDiGetDeviceInstanceIdW(di, &dd, inst, 512, nullptr); presentIds.insert(Lower(inst));
+            total++;
+            PciInfo d = ReadPciInfo(di, dd, true); std::wstring why;
+            int score = ScoreDmaSuspect(d, why);
+            if (score < 2) continue;
+            flagged++;
+            Report(DmaSeverity(score), L"DMA", F(L"Possibile scheda DMA: %s", d.desc.empty() ? L"dispositivo PCI senza nome" : d.desc.c_str()),
+                F(L"%s | PCIe generazione %u x%u, porte I/O %d, aree di memoria %d | %s", d.hwLower.c_str(), d.maxSpeed, d.maxWidth, d.ioRanges, d.memRanges, why.c_str()));
+        }
+        SetupDiDestroyDeviceInfoList(di);
     }
-    SetupDiDestroyDeviceInfoList(di);
-    Report(S_INFO, L"DMA", F(L"%d dispositivi PCI analizzati", total), L"Una scheda DMA con firmware che imita un dispositivo reale non è distinguibile da qui");
+    // 2) dispositivi visti in passato e ora assenti: Windows ricorda ogni scheda PCI mai collegata, con le date.
+    //    Una scheda DMA tolta prima del controllo resta scritta qui.
+    int gone = 0, recent = 0; u64 now = NowFt();
+    di = SetupDiGetClassDevsW(nullptr, L"PCI", nullptr, DIGCF_ALLCLASSES);
+    if (di != INVALID_HANDLE_VALUE) {
+        SP_DEVINFO_DATA dd{}; dd.cbSize = sizeof(dd);
+        for (DWORD i = 0; SetupDiEnumDeviceInfo(di, i, &dd); i++) {
+            wchar_t inst[512] = L""; SetupDiGetDeviceInstanceIdW(di, &dd, inst, 512, nullptr);
+            if (presentIds.count(Lower(inst))) continue;
+            gone++;
+            PciInfo d = ReadPciInfo(di, dd, false); std::wstring why;
+            int score = ScoreDmaSuspect(d, why);
+            u64 arrived = DevPropTime(di, dd, DEVPKEY_Device_LastArrivalDate), removed = DevPropTime(di, dd, DEVPKEY_Device_LastRemovalDate), first = DevPropTime(di, dd, DEVPKEY_Device_FirstInstallDate);
+            std::wstring dates = F(L"prima installazione %s, ultimo collegamento %s, rimozione %s", first ? FtText(first).c_str() : L"?", arrived ? FtText(arrived).c_str() : L"?", removed ? FtText(removed).c_str() : L"?");
+            std::wstring name = d.desc.empty() ? L"dispositivo PCI senza nome" : d.desc;
+            if (score >= 2) Report(DmaSeverity(score), L"DMA", F(L"Possibile scheda DMA collegata in passato e ora rimossa: %s", name.c_str()), d.hwLower + L" | " + dates + L" | " + why);
+            else if (removed && now > removed && now - removed < 14ull * 24 * 3600 * 10000000 && recent++ < 6)
+                Report(S_LOW, L"DMA", F(L"Scheda PCI rimossa dal PC negli ultimi 14 giorni: %s", name.c_str()), d.hwLower + L" | " + dates);
+        }
+        SetupDiDestroyDeviceInfoList(di);
+    }
+    Report(S_INFO, L"DMA", F(L"%d dispositivi PCI collegati e %d rimossi in passato analizzati, %d sospetti", total, gone, flagged),
+        L"Un firmware fatto bene, con collegamento e risorse identici al dispositivo imitato, da Windows non è distinguibile");
 }
+
 
 // ───────────────────────────── 12. DLL scaricate dal processo ─────────────────────────────
 
@@ -3015,10 +3123,20 @@ static bool SendReport(std::wstring api, const Target* t, const char* verdict, i
 static int RunLogicTests() {
     int fails = 0;
     auto check = [&](bool ok, const wchar_t* what) { Out(F(L"  [%s] %s\n", ok ? L"PASS" : L"FAIL", what)); if (!ok) fails++; };
-    check(ClassifyPci(Lower(L"PCI\\VEN_10EE&DEV_0666&SUBSYS_000710EE&REV_02")) == 2, L"DMA: ID di default pcileech -> grave");
-    check(ClassifyPci(Lower(L"PCI\\VEN_10EE&DEV_7024&SUBSYS_000710EE")) == 1, L"DMA: altro dispositivo Xilinx -> sospetto");
-    check(ClassifyPci(Lower(L"PCI\\VEN_8086&DEV_A0F0&SUBSYS_00748086")) == 0, L"DMA: scheda Intel -> ignorata");
-    check(ClassifyPci(Lower(L"PCI\\VEN_10DE&DEV_2684")) == 0, L"DMA: GPU NVIDIA -> ignorata");
+    auto pci = [](const wchar_t* hw, int cls, int sub, UINT32 speed, int io, int mem, UINT32 problem = 0) {
+        PciInfo d; d.hwLower = Lower(hw); d.hasClass = cls >= 0; d.baseClass = cls < 0 ? 0 : cls; d.subClass = sub; d.maxSpeed = speed; d.maxWidth = 1; d.ioRanges = io; d.memRanges = mem; d.problem = problem; return d;
+    };
+    std::wstring dw;
+    check(DmaSeverity(ScoreDmaSuspect(pci(L"PCI\\VEN_10EE&DEV_0666&SUBSYS_000710EE", 0xFF, 0, 2, 0, 1), dw)) == S_CRITICAL, L"DMA: ID di default pcileech -> critico");
+    dw.clear(); check(DmaSeverity(ScoreDmaSuspect(pci(L"PCI\\VEN_10EE&DEV_7024", 0xFF, 0, 2, 0, 1), dw)) == S_MEDIUM, L"DMA: altro dispositivo Xilinx -> sospetto");
+    dw.clear(); check(ScoreDmaSuspect(pci(L"PCI\\VEN_8086&DEV_A0F0", 2, 0x80, 2, 0, 2), dw) == 0 && ScoreDmaSuspect(pci(L"PCI\\VEN_10DE&DEV_2684", 3, 0, 4, 1, 3), dw) == 0, L"DMA: Wi-Fi Intel e GPU NVIDIA -> ignorati");
+    // il caso del firmware studiato: FPGA di seconda generazione che si presenta come porta parallela, con driver funzionante
+    dw.clear(); check(DmaSeverity(ScoreDmaSuspect(pci(L"PCI\\VEN_1C00&DEV_3250", 7, 1, 2, 0, 1), dw)) == S_CRITICAL, L"DMA: finta porta parallela (seconda generazione, senza porte I/O) -> critico");
+    dw.clear(); check(DmaSeverity(ScoreDmaSuspect(pci(L"PCI\\VEN_AAAA&DEV_BBBB", 7, 1, 1, 0, 1), dw)) == S_HIGH, L"DMA: porta parallela sconosciuta senza porte I/O -> grave");
+    dw.clear(); check(DmaSeverity(ScoreDmaSuspect(pci(L"PCI\\VEN_1C00&DEV_3250", 7, 1, 1, 2, 0), dw)) == S_LOW, L"DMA: vera scheda parallela (prima generazione, con porte I/O) -> solo nota");
+    dw.clear(); check(DmaSeverity(ScoreDmaSuspect(pci(L"PCI\\VEN_10EC&DEV_8168", 2, 0, 2, 1, 2), dw)) == S_MEDIUM, L"DMA: finta Realtek 8168 con collegamento di seconda generazione -> sospetta");
+    dw.clear(); check(ScoreDmaSuspect(pci(L"PCI\\VEN_10EC&DEV_8168", 2, 0, 1, 1, 2), dw) == 0 && ScoreDmaSuspect(pci(L"PCI\\VEN_8086&DEV_A0E3", 7, 0x80, 0, 0, 1), dw) == 0, L"DMA: vera Realtek 8168 e gestione remota Intel -> ignorate");
+    dw.clear(); check(ScoreDmaSuspect(pci(L"PCI\\VEN_1022&DEV_15DF", 0x10, 0x80, 3, 0, 2, 28), dw) == 0, L"DMA: dispositivo normale senza driver -> ignorato");
 
     std::vector<BYTE> dp;
     auto node = [&](BYTE type, BYTE sub, const void* data, size_t n) { dp.push_back(type); dp.push_back(sub); WORD len = (WORD)(n + 4); dp.insert(dp.end(), (BYTE*)&len, (BYTE*)&len + 2); dp.insert(dp.end(), (const BYTE*)data, (const BYTE*)data + n); };
