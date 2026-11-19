@@ -25,6 +25,7 @@
 #include <ncrypt.h>
 #include <fltuser.h>
 #include <cfgmgr32.h>
+#include <esent.h>
 #include <initguid.h>       // deve precedere devpkey.h e pciprop.h: fa definire qui le chiavi delle proprietà dei dispositivi
 #include <devpkey.h>
 #include <pciprop.h>
@@ -58,6 +59,7 @@
 #pragma comment(lib, "fltlib.lib")
 #pragma comment(lib, "version.lib")
 #pragma comment(lib, "cfgmgr32.lib")
+#pragma comment(lib, "esent.lib")
 
 typedef unsigned long long u64;
 
@@ -3026,6 +3028,182 @@ static void CheckDefenderAndUsbHistory() {
     });
 }
 
+// ───────────────────────────── 26. SRUM: consumo di rete e storico delle esecuzioni ─────────────────────────────
+// Windows registra, per ogni programma, quanti dati ha inviato e ricevuto e quando è stato in esecuzione, e lo tiene
+// per circa un mese: sopravvive ai riavvii e alla cancellazione del file. Serve a due cose:
+//  - un programma che non usa MAI la rete (Blocco note, Paint, la console...) e che invece ha trasmesso dati ha quasi
+//    certamente ospitato codice iniettato che parlava con il proprio server;
+//  - si vede cosa è stato eseguito nei giorni scorsi, anche se il giocatore ha riavviato prima del controllo.
+
+// nome del programma da una voce SRUM: percorso del kernel (\Device\HarddiskVolume3\...\x.exe) oppure "!!x.exe!data!hash!"
+static std::wstring SrumAppName(const std::wstring& raw) {
+    std::wstring l = Lower(raw);
+    if (l.compare(0, 2, L"!!") == 0) { size_t e = l.find(L'!', 2); return e == std::wstring::npos ? l.substr(2) : l.substr(2, e - 2); }
+    return BaseName(l);
+}
+// programmi di Windows che non hanno alcun motivo di aprire una connessione
+static bool NeverUsesNetwork(const std::wstring& nameLower) {
+    static const wchar_t* list[] = { L"notepad.exe", L"mspaint.exe", L"wordpad.exe", L"write.exe", L"charmap.exe", L"osk.exe", L"magnify.exe", L"snippingtool.exe", L"calc.exe",
+        L"conhost.exe", L"ctfmon.exe", L"fontdrvhost.exe", L"dwm.exe", L"csrss.exe", L"winlogon.exe", L"smss.exe", L"wininit.exe", L"audiodg.exe", L"regedit.exe", L"cmd.exe",
+        L"taskmgr.exe", L"lsaiso.exe", L"sihost.exe", L"dllhost.exe", L"notepad++.exe", L"winver.exe", L"cleanmgr.exe", L"dxdiag.exe", L"perfmon.exe", L"resmon.exe", L"textinputhost.exe" };
+    for (auto n : list) if (nameLower == n) return true;
+    return false;
+}
+static std::wstring BytesText(u64 b) { return b >= (1ull << 20) ? F(L"%.1f MB", b / 1048576.0) : F(L"%llu KB", (b + 1023) / 1024); }
+
+static bool RunHidden(std::wstring cmd, DWORD timeoutMs) {
+    STARTUPINFOW si{}; si.cb = sizeof(si); si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return false;
+    DWORD code = 1;
+    if (WaitForSingleObject(pi.hProcess, timeoutMs) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code); else TerminateProcess(pi.hProcess, 1);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    return code == 0;
+}
+
+struct SrumApp { std::wstring raw; u64 sent = 0, recv = 0, lastNet = 0, lastRun = 0; };
+
+// legge dal database copiato: nomi delle applicazioni, traffico di rete e momenti di esecuzione degli ultimi `days` giorni
+static bool ReadSrum(const std::wstring& db, const std::wstring& workDir, int days, std::map<long, SrumApp>& apps, u64& oldest, std::wstring& err) {
+    unsigned long pageSize = 0;
+    if (JetGetDatabaseFileInfoW(db.c_str(), &pageSize, sizeof(pageSize), JET_DbInfoPageSize) < 0 || !pageSize) { err = L"file non riconosciuto come database"; return false; }
+    JetSetSystemParameterW(nullptr, 0, JET_paramDatabasePageSize, pageSize, nullptr);
+    JET_INSTANCE inst = 0; JET_SESID ses = 0; JET_DBID dbid = 0; bool ok = false;
+    if (JetCreateInstanceW(&inst, L"xyre_srum") < 0) { err = L"motore del database non disponibile"; return false; }
+    std::wstring dir = workDir + L"\\";
+    JetSetSystemParameterW(&inst, 0, JET_paramRecovery, 0, L"Off");
+    JetSetSystemParameterW(&inst, 0, JET_paramTempPath, 0, dir.c_str());
+    JetSetSystemParameterW(&inst, 0, JET_paramSystemPath, 0, dir.c_str());
+    JetSetSystemParameterW(&inst, 0, JET_paramLogFilePath, 0, dir.c_str());
+    JetSetSystemParameterW(&inst, 0, JET_paramNoInformationEvent, 1, nullptr);
+    JetSetSystemParameterW(&inst, 0, JET_paramMaxTemporaryTables, 0, nullptr);
+    JET_ERR e = JetInit(&inst);
+    if (e < 0) { err = F(L"avvio del motore fallito (%ld)", e); return false; }
+    do {
+        if ((e = JetBeginSessionW(inst, &ses, nullptr, nullptr)) < 0) break;
+        if ((e = JetAttachDatabaseW(ses, db.c_str(), JET_bitDbReadOnly)) < 0) break;
+        if ((e = JetOpenDatabaseW(ses, db.c_str(), nullptr, &dbid, JET_bitDbReadOnly)) < 0) break;
+        auto col = [&](JET_TABLEID t, const wchar_t* name) { JET_COLUMNDEF d{}; d.cbStruct = sizeof(d); return JetGetTableColumnInfoW(ses, t, name, &d, sizeof(d), JET_ColInfo) >= 0 ? d.columnid : (JET_COLUMNID)0; };
+        auto getLL = [&](JET_TABLEID t, JET_COLUMNID c) { long long v = 0; unsigned long got = 0; JetRetrieveColumn(ses, t, c, &v, sizeof(v), &got, 0, nullptr); return v; };
+        // SRUM salva data e ora come numero di giorni dal 30 dicembre 1899; 109205 sono i giorni tra il 1601 e quella data
+        auto getTime = [&](JET_TABLEID t, JET_COLUMNID c) -> u64 { double d = 0; unsigned long got = 0; if (JetRetrieveColumn(ses, t, c, &d, sizeof(d), &got, 0, nullptr) < 0 || d < 1.0) return 0; return (u64)((d + 109205.0) * 864000000000.0); };
+        u64 since = NowFt() - (u64)days * 24 * 3600 * 10000000ull;
+
+        JET_TABLEID tm = 0;         // tabella che associa un numero a ogni applicazione
+        if ((e = JetOpenTableW(ses, dbid, L"SruDbIdMapTable", nullptr, 0, JET_bitTableReadOnly, &tm)) < 0) break;
+        JET_COLUMNID cType = col(tm, L"IdType"), cIdx = col(tm, L"IdIndex"), cBlob = col(tm, L"IdBlob");
+        for (JET_ERR m = JetMove(ses, tm, JET_MoveFirst, 0); m >= 0; m = JetMove(ses, tm, JET_MoveNext, 0)) {
+            BYTE type = 0xFF; long idx = 0; unsigned long got = 0; BYTE blob[2048];
+            JetRetrieveColumn(ses, tm, cType, &type, sizeof(type), &got, 0, nullptr);
+            JetRetrieveColumn(ses, tm, cIdx, &idx, sizeof(idx), &got, 0, nullptr);
+            if (type == 3) continue;                                         // 3 = utente (SID), non un programma
+            if (JetRetrieveColumn(ses, tm, cBlob, blob, sizeof(blob) - 2, &got, 0, nullptr) < 0 || got < 4) continue;
+            std::wstring s((const wchar_t*)blob, got / 2); s = s.c_str();
+            apps[idx].raw = s;
+        }
+        JetCloseTable(ses, tm);
+
+        JET_TABLEID tn = 0;         // traffico di rete per applicazione
+        if (JetOpenTableW(ses, dbid, L"{973F5D5C-1D90-4944-BE8E-24B94231A174}", nullptr, 0, JET_bitTableReadOnly, &tn) >= 0) {
+            JET_COLUMNID cApp = col(tn, L"AppId"), cTs = col(tn, L"TimeStamp"), cS = col(tn, L"BytesSent"), cR = col(tn, L"BytesRecvd");
+            for (JET_ERR m = JetMove(ses, tn, JET_MoveFirst, 0); m >= 0; m = JetMove(ses, tn, JET_MoveNext, 0)) {
+                u64 ts = getTime(tn, cTs);
+                if (ts && (!oldest || ts < oldest)) oldest = ts;
+                if (ts < since) continue;
+                long app = 0; unsigned long got = 0; JetRetrieveColumn(ses, tn, cApp, &app, sizeof(app), &got, 0, nullptr);
+                auto it = apps.find(app); if (it == apps.end()) continue;
+                it->second.sent += (u64)getLL(tn, cS); it->second.recv += (u64)getLL(tn, cR);
+                if (ts > it->second.lastNet) it->second.lastNet = ts;
+            }
+            JetCloseTable(ses, tn);
+        }
+        JET_TABLEID ta = 0;         // utilizzo delle risorse: una riga per ogni ora in cui il programma era in esecuzione
+        if (JetOpenTableW(ses, dbid, L"{D10CA2FE-6FCF-4F6D-848E-B2E99266FA89}", nullptr, 0, JET_bitTableReadOnly, &ta) >= 0) {
+            JET_COLUMNID cApp = col(ta, L"AppId"), cTs = col(ta, L"TimeStamp");
+            for (JET_ERR m = JetMove(ses, ta, JET_MoveFirst, 0); m >= 0; m = JetMove(ses, ta, JET_MoveNext, 0)) {
+                u64 ts = getTime(ta, cTs);
+                if (ts && (!oldest || ts < oldest)) oldest = ts;
+                if (ts < since) continue;
+                long app = 0; unsigned long got = 0; JetRetrieveColumn(ses, ta, cApp, &app, sizeof(app), &got, 0, nullptr);
+                auto it = apps.find(app);
+                if (it != apps.end() && ts > it->second.lastRun) it->second.lastRun = ts;
+            }
+            JetCloseTable(ses, ta);
+        }
+        ok = true;
+    } while (false);
+    if (!ok) err = F(L"lettura fallita (codice %ld)", e);
+    if (dbid) JetCloseDatabase(ses, dbid, 0);
+    if (ses) { JetDetachDatabaseW(ses, db.c_str()); JetEndSession(ses, 0); }
+    JetTerm(inst);
+    return ok;
+}
+
+static void CheckSrum() {
+    if (!g_elevated) { Report(S_INFO, L"SRUM", L"Storico di rete ed esecuzioni (SRUM) non leggibile senza privilegi di amministratore"); return; }
+    wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
+    std::wstring work = std::wstring(tmp) + F(L"xyre_srum_%lu", GetCurrentProcessId());
+    CreateDirectoryW(work.c_str(), nullptr);
+    std::wstring sru = WinDir() + L"\\System32\\sru", src = sru + L"\\SRUDB.dat", dst = work + L"\\srudb.dat", tool = WinDir() + L"\\System32\\esentutl.exe";
+    // il database è tenuto aperto da Windows: lo si copia da una copia shadow del disco, con i registri applicati
+    bool copied = RunHidden(F(L"\"%s\" /y \"%s\" /vss /vssrec sru \"%s\" /d \"%s\"", tool.c_str(), src.c_str(), sru.c_str(), dst.c_str()), 120000) && GetFileAttributesW(dst.c_str()) != INVALID_FILE_ATTRIBUTES;
+    if (!copied) { DeleteFileW(dst.c_str()); copied = RunHidden(F(L"\"%s\" /y \"%s\" /vss /d \"%s\"", tool.c_str(), src.c_str(), dst.c_str()), 120000) && GetFileAttributesW(dst.c_str()) != INVALID_FILE_ATTRIBUTES; }
+    auto cleanup = [&]() {
+        WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW((work + L"\\*").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) { do { DeleteFileW((work + L"\\" + fd.cFileName).c_str()); } while (FindNextFileW(h, &fd)); FindClose(h); }
+        RemoveDirectoryW(work.c_str());
+    };
+    if (!copied) { Report(S_INFO, L"SRUM", L"Database SRUM non copiabile (copia shadow non disponibile)"); cleanup(); return; }
+    const int days = 7;
+    std::map<long, SrumApp> apps; u64 oldest = 0; std::wstring err;
+    bool ok = ReadSrum(dst, work, days, apps, oldest, err);
+    if (!ok) {      // copia rimasta in stato incoerente: la si ripara e si riprova
+        RunHidden(F(L"\"%s\" /p \"%s\" /o", tool.c_str(), dst.c_str()), 180000);
+        apps.clear(); oldest = 0; ok = ReadSrum(dst, work, days, apps, oldest, err);
+    }
+    cleanup();
+    if (!ok) { Report(S_INFO, L"SRUM", L"Database SRUM non leggibile: " + err); return; }
+
+    std::wstring win = Lower(WinDir()) + L"\\";
+    int withNet = 0, nGone = 0, nTool = 0, nUnsigned = 0; u64 day = 24ull * 3600 * 10000000, now = NowFt();
+    // lo stesso programma compare più volte (percorso scritto con maiuscole diverse): si sommano le voci
+    std::map<std::wstring, SrumApp> merged;
+    for (auto& [id, a] : apps) {
+        if (!a.lastNet && !a.lastRun) continue;
+        SrumApp& m = merged[Lower(a.raw)];
+        if (m.raw.empty()) m.raw = a.raw;
+        m.sent += a.sent; m.recv += a.recv; m.lastNet = std::max(m.lastNet, a.lastNet); m.lastRun = std::max(m.lastRun, a.lastRun);
+    }
+    for (auto& [key, a] : merged) {
+        std::wstring name = SrumAppName(a.raw), path = a.raw.compare(0, 8, L"\\Device\\") == 0 || a.raw.compare(0, 8, L"\\device\\") == 0 ? DeviceToDos(a.raw) : L"", lp = Lower(path);
+        u64 total = a.sent + a.recv; if (total) withNet++;
+        bool isExe = HasExt(name, { L".exe" });
+        std::wstring net = total ? F(L"inviati %s, ricevuti %s negli ultimi %d giorni, ultima attività di rete %s", BytesText(a.sent).c_str(), BytesText(a.recv).c_str(), days, FtText(a.lastNet).c_str()) : L"";
+        std::wstring run = a.lastRun ? L"ultima esecuzione registrata " + FtText(a.lastRun) : L"";
+        // 1) programma che non usa mai la rete e che invece ha trasmesso
+        if (isExe && NeverUsesNetwork(name) && total >= 4096) {
+            bool real = path.empty() || lp.compare(0, win.size(), win) == 0;
+            bool recent = now - a.lastNet < day;
+            Report(recent || total >= (1u << 20) ? S_CRITICAL : S_HIGH, L"SRUM", F(L"%s ha usato la rete: è un programma che non si collega mai a nulla", name.c_str()),
+                (path.empty() ? a.raw : path) + L" | " + net + (real ? L" | segno di codice iniettato che comunicava con un server" : L" | e non è nemmeno il vero programma di Windows: sta in un'altra cartella"));
+            continue;
+        }
+        if (!isExe) continue;
+        bool tool = IsTraceName(name);
+        bool gone = !path.empty() && GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES;
+        // 2) tool o cheat noto eseguito nei giorni scorsi
+        if (tool && nTool++ < 12) { Report(gone ? S_HIGH : S_MEDIUM, L"SRUM", F(L"Tool noto eseguito negli ultimi %d giorni%s: %s", days, gone ? L" e non più presente" : L"", name.c_str()), (path.empty() ? a.raw : path) + (run.empty() ? L"" : L" | " + run) + (total ? L" | " + net : L"")); continue; }
+        // 3) programma che ha usato la rete e poi è sparito dal disco
+        if (gone && total && InUserWorkDir(lp) && !Contains(lp, L"\\appdata\\") && nGone++ < 12) { Report(S_HIGH, L"SRUM", F(L"Programma che ha usato la rete e poi è stato cancellato: %s", name.c_str()), path + L" | " + net); continue; }
+        if (gone && InUserWorkDir(lp) && !Contains(lp, L"\\appdata\\") && !Contains(lp, L"\\temp\\") && nGone++ < 12) { Report(S_MEDIUM, L"SRUM", F(L"Programma eseguito negli ultimi %d giorni e poi cancellato: %s", days, name.c_str()), path + L" | " + run); continue; }
+        // 4) programma non firmato in una cartella dell'utente che ha usato la rete (loader con licenza online)
+        if (total >= 65536 && !gone && !path.empty() && InUserWorkDir(lp) && !Contains(lp, L"\\appdata\\") && FileSig(path) != SIG_TRUSTED && nUnsigned++ < 10)
+            Report(S_LOW, L"SRUM", F(L"Programma non firmato in una cartella dell'utente che ha usato la rete: %s", name.c_str()), path + L" | " + net);
+    }
+    Report(S_INFO, L"SRUM", F(L"Storico SRUM letto: %zu programmi conosciuti, %d con traffico di rete negli ultimi %d giorni", apps.size(), withNet, days),
+        (oldest ? L"dati disponibili dal " + FtText(oldest) : std::wstring(L"")) + L" | Windows aggiorna questo archivio circa una volta l'ora: l'ultima ora può mancare");
+}
+
 // ───────────────────────────── main ─────────────────────────────
 
 static DWORD FindTarget(const std::wstring& arg) {
@@ -3233,6 +3411,12 @@ static int RunLogicTests() {
     BYTE junk[5] = { 1, 0, 0, 0, 0xFF };
     check(!ParseBootOption(junk, sizeof(junk), bd, bp), L"Boot: voce corrotta -> scartata senza letture fuori buffer");
 
+    // SRUM: nomi delle applicazioni e programmi che non usano mai la rete
+    check(SrumAppName(L"\\Device\\HarddiskVolume3\\Windows\\System32\\notepad.exe") == L"notepad.exe" && SrumAppName(L"!!mspaint.exe!2026/11/01:10:00:00!1a2b!") == L"mspaint.exe",
+        L"SRUM: nome del programma dai due formati delle voci");
+    check(NeverUsesNetwork(L"notepad.exe") && NeverUsesNetwork(L"conhost.exe") && !NeverUsesNetwork(L"onedrive.exe") && !NeverUsesNetwork(L"svchost.exe") && !NeverUsesNetwork(L"chrome.exe"),
+        L"SRUM: programmi che non usano mai la rete");
+
     // processi camuffati e dispositivi di driver vulnerabili
     std::wstring wh;
     check(SystemNameMatch(L"svchost.exe") == 1 && SystemNameMatch(L"svch0st.exe", &wh) == 2 && wh == L"svchost.exe" && SystemNameMatch(L"lsasss.exe") == 2 && SystemNameMatch(L"expiorer.exe") == 2,
@@ -3335,6 +3519,8 @@ int wmain(int argc, wchar_t** argv) {
     Section(L"Storico della sessione: altre tracce");
     CheckUserTraces();
     CheckDefenderAndUsbHistory();
+    Section(L"Storico degli ultimi giorni: rete ed esecuzioni (SRUM)");
+    CheckSrum();
 
     Target t; bool haveTarget = false;
     if (!targetArg.empty()) {
