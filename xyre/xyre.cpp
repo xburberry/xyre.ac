@@ -119,6 +119,7 @@ static bool Contains(const std::wstring& hay, const wchar_t* needle) {
 static std::wstring g_ctx;          // prefisso del titolo (es. il processo host che si sta analizzando)
 static Sev g_minSev = S_INFO;       // sotto questa gravità non si segnala (usato per gli host overlay, molto rumorosi)
 static bool g_strictRwx = false;    // nei processi di sistema la memoria privata RWX è già di per sé un segnale forte
+static std::set<void*> g_systemHeldObjects;     // oggetti-processo di cui il processo System tiene un handle
 
 static void Report(Sev sev, const wchar_t* cat, const std::wstring& titleIn, const std::wstring& detail = L"") {
     if (sev < g_minSev) return;
@@ -2142,32 +2143,40 @@ static void CheckEfiFileOnDisk(const std::wstring& full, const std::wstring& sho
 // mappato a mano (da EFI o da un driver vulnerabile), che esiste in memoria ma non nell'elenco dei driver.
 static void CheckSystemThreads() {
     std::vector<BYTE> mods, procs;
-    if (!QuerySystem(SysModuleInformation, mods) || !QuerySystem((SYSTEM_INFORMATION_CLASS)5, procs)) { Report(S_INFO, L"KTHREAD", L"Thread di sistema non interrogabili"); return; }
+    // classe 57: come l'elenco normale dei processi, ma per ogni thread riporta DUE indirizzi di partenza
+    if (!QuerySystem(SysModuleInformation, mods) || !QuerySystem((SYSTEM_INFORMATION_CLASS)57, procs)) { Report(S_INFO, L"KTHREAD", L"Thread di sistema non interrogabili"); return; }
+    const size_t kThr = 0x88;       // dimensione di una voce thread estesa
     KMODULES* km = (KMODULES*)mods.data();
     bool haveBases = false;
     for (ULONG i = 0; i < km->Count; i++) if (km->Modules[i].ImageBase) haveBases = true;
     if (!haveBases) { Report(S_INFO, L"KTHREAD", L"Controllo dei thread di sistema saltato (servono privilegi di amministratore)"); return; }
     std::set<ULONG> owners;         // quanti driver diversi possiedono almeno un thread: conferma che gli indirizzi letti sono quelli reali
     auto inModule = [&](u64 a) { for (ULONG i = 0; i < km->Count; i++) { u64 b = (u64)km->Modules[i].ImageBase; if (a >= b && a < b + km->Modules[i].ImageSize) { owners.insert(i); return true; } } return false; };
-    int total = 0, bad = 0;
+    int total = 0, bad = 0, spoofed = 0;
     for (size_t off = 0; off + 0x100 <= procs.size();) {
         const BYTE* p = procs.data() + off;
         ULONG next = *(ULONG*)p, threads = *(ULONG*)(p + 4);
-        if (*(u64*)(p + 0x50) == 4 && off + 0x100 + (size_t)threads * 0x50 <= procs.size()) {       // processo System
+        if (*(u64*)(p + 0x50) == 4 && off + 0x100 + (size_t)threads * kThr <= procs.size()) {       // processo System
             for (ULONG i = 0; i < threads; i++) {
-                const BYTE* th = p + 0x100 + (size_t)i * 0x50;
-                u64 start = *(u64*)(th + 0x20), tid = *(u64*)(th + 0x30), created = *(u64*)(th + 0x10);
+                const BYTE* th = p + 0x100 + (size_t)i * kThr;
+                u64 start = *(u64*)(th + 0x20), tid = *(u64*)(th + 0x30), created = *(u64*)(th + 0x10), win32 = *(u64*)(th + 0x60);
                 if (!start) continue;
                 total++;
-                if (!inModule(start) && bad++ < 10)
+                bool startOk = inModule(start);
+                if (!startOk && bad++ < 10)
                     Report(S_CRITICAL, L"KTHREAD", F(L"Thread di sistema %llu parte da codice che non appartiene a nessun driver caricato", tid),
                         F(L"indirizzo 0x%llX | creato %s | un driver mappato a mano (da EFI o tramite driver vulnerabile) lascia esattamente questa traccia", start, FtText(created).c_str()));
+                // Il kernel tiene due copie dell'indirizzo di partenza. I cheat che lo falsificano per farlo cadere dentro un
+                // driver legittimo spesso ne correggono una sola: l'altra indica ancora il loro codice.
+                else if (startOk && win32 >= 0xFFFF800000000000ull && !inModule(win32) && spoofed++ < 10)
+                    Report(S_CRITICAL, L"KTHREAD", F(L"Thread di sistema %llu con indirizzo di partenza falsificato", tid),
+                        F(L"dichiarato 0x%llX (dentro un driver), reale 0x%llX (fuori da ogni driver) | creato %s", start, win32, FtText(created).c_str()));
             }
         }
         if (!next) break;
         off += next;
     }
-    Report(S_INFO, L"KTHREAD", F(L"%d thread di sistema confrontati con i driver caricati, %d fuori da ogni driver", total, bad), F(L"i thread appartengono a %zu driver diversi", owners.size()));
+    Report(S_INFO, L"KTHREAD", F(L"%d thread di sistema confrontati con i driver caricati, %d fuori da ogni driver, %d con indirizzo falsificato", total, bad, spoofed), F(L"i thread appartengono a %zu driver diversi", owners.size()));
 }
 
 // cerca kit di avvio EFI (chiavette, cartelle dell'utente)
@@ -2773,6 +2782,7 @@ static void CheckTerminatedProcesses() {
                     bool gone = GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES, tool = IsTraceName(Lower(name));
                     SigState s = gone ? SIG_ERROR : FileSig(path);
                     std::wstring det = F(L"%s | avviato %s, chiuso %s | l'oggetto è ancora tenuto da %s", path.c_str(), FtText(ct).c_str(), FtText(xt).c_str(), procs.count(holder) ? procs[holder].c_str() : L"un processo di sistema");
+                    if (e.Object && g_systemHeldObjects.count(e.Object)) det += L" | ANCHE IL KERNEL (System) ne tiene un handle: lo aveva aperto un driver";
                     if (gone) Report(tool ? S_CRITICAL : S_HIGH, L"STORICO", F(L"Programma eseguito, chiuso e poi cancellato dal disco: %s", name.c_str()), det);
                     else if (tool) Report(S_HIGH, L"STORICO", F(L"Tool noto eseguito e chiuso in questa sessione: %s", name.c_str()), det);
                     else if (s != SIG_TRUSTED && InUserWorkDir(lp) && !Contains(lp, L"\\appdata\\")) Report(S_MEDIUM, L"STORICO", F(L"Programma %s eseguito e chiuso in questa sessione: %s", SigText(s), name.c_str()), det);
@@ -3204,6 +3214,106 @@ static void CheckSrum() {
         (oldest ? L"dati disponibili dal " + FtText(oldest) : std::wstring(L"")) + L" | Windows aggiorna questo archivio circa una volta l'ora: l'ultima ora può mancare");
 }
 
+// ───────────────────────────── 27. il processo System (PID 4) ─────────────────────────────
+// Un driver non ha un processo suo: lavora dentro "System". Quando un driver di cheat apre il gioco, crea thread o
+// riserva memoria, lo fa da lì, e molti non ripuliscono: l'handle resta nella tabella di System fino al riavvio,
+// anche dopo che il driver è stato scaricato. Qui si guarda cosa c'è dentro System che non dovrebbe esserci.
+
+// Su un PC normale System tiene già aperto quasi ogni processo, spesso con diritti di modifica: quello da solo non dice
+// nulla. Misurando un sistema pulito si vede però che lo fa sempre allo stesso modo: poche combinazioni di diritti,
+// pochi handle per processo, e mai handle sui thread degli altri processi. Un driver di cheat esce da questo schema.
+static bool UsualKernelProcessMask(ULONG a) {
+    static const ULONG usual[] = { 0x102A, 0x1FFFFF, 0x1028, 0x40, 0x0, 0x1478, 0x1000, 0x1400, 0x100000, 0x101000, 0x1FFFFB };
+    for (auto u : usual) if (a == u) return true;
+    return false;
+}
+// soglia oltre la quale gli handle di System verso un solo processo sono troppi (misurato: mediana 4, massimo 33 sui servizi)
+static bool TooManySystemHandles(int count, DWORD session) { return session != 0 ? count > 25 : count > 80; }
+
+static void CheckSystemProcess(bool verbose) {
+    if (!g_elevated) { Report(S_INFO, L"PID4", L"Ispezione del processo System saltata (servono privilegi di amministratore)"); return; }
+    // Gli handle di System non si possono duplicare. Ma ogni handle punta a un oggetto del kernel che ha un indirizzo:
+    // aprendo noi tutti i processi e i thread scopriamo l'indirizzo di ciascuno, e così capiamo a chi puntano quelli di System.
+    auto procs = ProcessList();
+    std::map<ULONG_PTR, DWORD> myProc; std::map<ULONG_PTR, std::pair<DWORD, DWORD>> myThr; std::vector<HANDLE> opened;
+    for (auto& [pid, name] : procs) if (pid) if (HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) { myProc[(ULONG_PTR)h] = pid; opened.push_back(h); }
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        THREADENTRY32 te{ sizeof(te) };
+        if (Thread32First(snap, &te)) do {
+            if (te.th32OwnerProcessID == 0 || opened.size() > 30000) continue;
+            if (HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID)) { myThr[(ULONG_PTR)h] = { te.th32OwnerProcessID, te.th32ThreadID }; opened.push_back(h); }
+        } while (Thread32Next(snap, &te));
+        CloseHandle(snap);
+    }
+    std::vector<BYTE> buf;
+    if (!QuerySystem(SysExtendedHandleInfo, buf)) { for (auto h : opened) CloseHandle(h); return; }
+    HINFO* hi = (HINFO*)buf.data();
+    DWORD self = GetCurrentProcessId(); USHORT procType = 0, thrType = 0;
+    std::map<PVOID, DWORD> objProc; std::map<PVOID, std::pair<DWORD, DWORD>> objThr;
+    for (ULONG_PTR i = 0; i < hi->Count; i++) {
+        HENTRY& e = hi->Handles[i];
+        if (e.Pid != self || !e.Object) continue;
+        auto p = myProc.find(e.Handle); if (p != myProc.end()) { objProc[e.Object] = p->second; procType = e.TypeIndex; }
+        auto t = myThr.find(e.Handle); if (t != myThr.end()) { objThr[e.Object] = t->second; thrType = e.TypeIndex; }
+    }
+    int total = 0, toProc = 0, toThread = 0, deadProc = 0;
+    struct PerProc { int count = 0; std::set<ULONG> oddMasks; ULONG threadAccess = 0; int threads = 0; };
+    std::map<DWORD, PerProc> per;
+    for (ULONG_PTR i = 0; i < hi->Count; i++) {
+        HENTRY& e = hi->Handles[i];
+        if (e.Pid != 4) continue;
+        total++;
+        if (e.TypeIndex == procType) {
+            g_systemHeldObjects.insert(e.Object);
+            auto it = objProc.find(e.Object);
+            if (it == objProc.end()) { deadProc++; continue; }
+            toProc++;
+            if (it->second == 4 || it->second == self) continue;
+            PerProc& pp = per[it->second]; pp.count++;
+            if (!UsualKernelProcessMask(e.Access)) pp.oddMasks.insert(e.Access);
+        } else if (e.TypeIndex == thrType) {
+            auto it = objThr.find(e.Object);
+            if (it == objThr.end()) continue;
+            toThread++;
+            if (it->second.first == 4 || it->second.first == self) continue;
+            PerProc& pp = per[it->second.first]; pp.threads++; pp.threadAccess |= e.Access;
+        }
+    }
+    for (auto h : opened) CloseHandle(h);
+
+    int flagged = 0;
+    for (auto& [pid, pp] : per) {
+        std::wstring name = procs.count(pid) ? procs[pid] : L"?", path = ProcPath(pid);
+        DWORD session = 0; ProcessIdToSessionId(pid, &session);
+        if (verbose) Out(F(L"    %-34s pid %-6lu sessione %lu: %d handle, %d sui thread\n", name.c_str(), pid, session, pp.count, pp.threads));
+        std::wstring tail = L" | lo ha fatto un driver, e resta così fino al riavvio anche se il driver è stato scaricato";
+        // 1) System non tiene mai handle sui thread degli altri processi
+        if (pp.threads) {
+            flagged++;
+            Report(session != 0 ? S_HIGH : S_MEDIUM, L"PID4", F(L"System tiene %d handle sui thread di %s (pid %lu): su un sistema normale non ne tiene nessuno", pp.threads, name.c_str(), pid),
+                F(L"%s | diritti 0x%X%s", path.c_str(), pp.threadAccess, tail.c_str()));
+        }
+        // 2) troppi handle sullo stesso processo: un driver che lo riapre a ogni operazione senza richiuderlo
+        if (TooManySystemHandles(pp.count, session)) {
+            flagged++;
+            Report(S_HIGH, L"PID4", F(L"System tiene %d handle aperti su %s (pid %lu): normalmente sono una manciata", pp.count, name.c_str(), pid), path + tail);
+        }
+        // 3) diritti richiesti in una combinazione che il kernel di Windows non usa
+        if (!pp.oddMasks.empty() && session != 0) {
+            flagged++;
+            std::wstring masks; for (auto m : pp.oddMasks) masks += F(L"0x%X ", m);
+            Report(S_MEDIUM, L"PID4", F(L"System ha aperto %s (pid %lu) con una combinazione di diritti insolita", name.c_str(), pid),
+                F(L"%s | diritti %s| il kernel usa sempre le stesse poche combinazioni: questa viene da un driver di terze parti", path.c_str(), masks.c_str()));
+        }
+    }
+    // 4) handle su processi che non esistono più
+    if (deadProc) Report(deadProc >= 3 ? S_HIGH : S_MEDIUM, L"PID4", F(L"System tiene ancora %d handle su processi già terminati", deadProc),
+        L"un driver ha aperto quei processi e non li ha mai richiusi: tra i programmi già chiusi, più sotto, è indicato quali");
+    Report(S_INFO, L"PID4", F(L"Processo System: %d handle, %d verso processi e %d verso thread, %d verso processi terminati; %d anomalie", total, toProc, toThread, deadProc, flagged));
+}
+
+
 // ───────────────────────────── main ─────────────────────────────
 
 static DWORD FindTarget(const std::wstring& arg) {
@@ -3411,6 +3521,12 @@ static int RunLogicTests() {
     BYTE junk[5] = { 1, 0, 0, 0, 0xFF };
     check(!ParseBootOption(junk, sizeof(junk), bd, bp), L"Boot: voce corrotta -> scartata senza letture fuori buffer");
 
+    // processo System: cosa è normale e cosa no (valori misurati su un sistema pulito)
+    check(UsualKernelProcessMask(0x102A) && UsualKernelProcessMask(0x1FFFFF) && !UsualKernelProcessMask(0x1F0FFF) && !UsualKernelProcessMask(0x410) && !UsualKernelProcessMask(0x38),
+        L"PID4: combinazioni di diritti usate dal kernel contro quelle tipiche di un driver esterno");
+    check(!TooManySystemHandles(9, 1) && TooManySystemHandles(40, 1) && !TooManySystemHandles(33, 0) && TooManySystemHandles(200, 0),
+        L"PID4: soglia degli handle per processo (utente e servizi)");
+
     // SRUM: nomi delle applicazioni e programmi che non usano mai la rete
     check(SrumAppName(L"\\Device\\HarddiskVolume3\\Windows\\System32\\notepad.exe") == L"notepad.exe" && SrumAppName(L"!!mspaint.exe!2026/11/01:10:00:00!1a2b!") == L"mspaint.exe",
         L"SRUM: nome del programma dai due formati delle voci");
@@ -3448,6 +3564,11 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--player" && i + 1 < argc) player = argv[++i];
         else if (a == L"-h" || a == L"--help" || a == L"/?") help = true;
         else if (a == L"--selftest") return RunLogicTests();
+        else if (a == L"--pid4") {      // elenco completo di ciò che il processo System tiene aperto: serve per confrontare un PC con un altro
+            g_elevated = IsElevated(); EnablePrivilege(L"SeDebugPrivilege");
+            CheckSystemProcess(true);
+            return 0;
+        }
         else if (a == L"--efi-scan" && i + 1 < argc) {      // controlla solo una cartella (es. una chiavetta) alla ricerca di binari EFI
             std::wstring dir = argv[++i]; if (!dir.empty() && dir.back() != L'\\') dir += L'\\';
             int visited = 0, files = 0;
@@ -3488,6 +3609,8 @@ int wmain(int argc, wchar_t** argv) {
     CheckDrivers();
     CheckMinifilters();
     CheckSystemThreads();
+    Section(L"Kernel: il processo System (PID 4)");
+    CheckSystemProcess(false);
     Section(L"Identità hardware");
     CollectHwid();
     Section(L"Boot / EFI / hypervisor");
