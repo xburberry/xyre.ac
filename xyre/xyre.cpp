@@ -51,6 +51,7 @@
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "ncrypt.lib")
 #pragma comment(lib, "fltlib.lib")
+#pragma comment(lib, "version.lib")
 
 typedef unsigned long long u64;
 
@@ -835,6 +836,26 @@ static void CheckIntegrity(Target& t) {
 
 // ───────────────────────────── 5. handle esterni (cheat external) ─────────────────────────────
 
+// livello di integrità di un processo (0x2000 medio, 0x3000 alto/amministratore, 0x4000 sistema); 0 se non leggibile
+static DWORD TokenIntegrity(HANDLE proc) {
+    HANDLE tok; DWORD rid = 0;
+    if (!OpenProcessToken(proc, TOKEN_QUERY, &tok)) return 0;
+    BYTE buf[128]; DWORD cb = 0;
+    if (GetTokenInformation(tok, TokenIntegrityLevel, buf, sizeof(buf), &cb)) {
+        PSID sid = ((TOKEN_MANDATORY_LABEL*)buf)->Label.Sid;
+        rid = *GetSidSubAuthority(sid, *GetSidSubAuthorityCount(sid) - 1);
+    }
+    CloseHandle(tok);
+    return rid;
+}
+static DWORD PidIntegrity(DWORD pid) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return 0;
+    DWORD r = TokenIntegrity(h); CloseHandle(h);
+    return r;
+}
+static const wchar_t* IntegrityText(DWORD rid) { return rid >= 0x4000 ? L"sistema" : rid >= 0x3000 ? L"alto" : rid >= 0x2000 ? L"medio" : rid ? L"basso" : L"?"; }
+
 static std::wstring AccessText(ULONG a) {
     std::wstring s;
     if (a & PROCESS_VM_READ) s += L"VM_READ ";
@@ -896,10 +917,73 @@ static void CheckHandles(Target& t) {
         }
         SigState s = FileSig(path);
         std::wstring lp = Lower(path);
+        // Windows non concede diritti di scrittura verso un processo di integrità superiore: se un handle così esiste,
+        // è stato duplicato da un processo privilegiato oppure i suoi diritti sono stati alzati da un driver
+        DWORD ownerIl = PidIntegrity(pid), targetIl = TokenIntegrity(t.h);
+        if (writer && ownerIl && targetIl && ownerIl < targetIl)
+            Report(S_HIGH, L"HANDLE", F(L"%s (pid %lu) ha diritti di scrittura sul processo pur avendo un livello di integrità inferiore", name.c_str(), pid),
+                F(L"%s | integrità %s contro %s del bersaglio | diritti: %s| impossibile con una normale OpenProcess", path.c_str(), IntegrityText(ownerIl), IntegrityText(targetIl), AccessText(access).c_str()));
         if (s == SIG_TRUSTED && lp.compare(0, win.size(), win) == 0) continue;   // componenti di Windows
         Sev sev = s == SIG_TRUSTED ? (writer ? S_LOW : S_INFO) : (writer ? S_CRITICAL : S_HIGH);
         Report(sev, L"HANDLE", F(L"%s (pid %lu, %s) ha un handle aperto sul processo", name.c_str(), pid, SigText(s)),
             F(L"%s| diritti: %s", path.c_str(), AccessText(access).c_str()));
+    }
+}
+
+// Handle sui THREAD del gioco: con SET_CONTEXT si dirotta un thread esistente verso il proprio codice senza crearne
+// di nuovi (thread hijacking), quindi senza far scattare i controlli sui thread iniettati.
+static void CheckThreadHandles(Target& t) {
+    std::vector<HANDLE> mine;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    THREADENTRY32 te{ sizeof(te) };
+    if (Thread32First(snap, &te)) do {
+        if (te.th32OwnerProcessID != t.pid || mine.size() >= 512) continue;
+        if (HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID)) mine.push_back(h);
+    } while (Thread32Next(snap, &te));
+    CloseHandle(snap);
+    std::vector<BYTE> buf;
+    if (mine.empty() || !QuerySystem(SysExtendedHandleInfo, buf)) { for (auto h : mine) CloseHandle(h); return; }
+    HINFO* hi = (HINFO*)buf.data();
+    DWORD self = GetCurrentProcessId();
+    std::set<ULONG_PTR> mineSet; for (auto h : mine) mineSet.insert((ULONG_PTR)h);
+    std::set<PVOID> objs; USHORT type = 0;
+    for (ULONG_PTR i = 0; i < hi->Count; i++) {
+        HENTRY& e = hi->Handles[i];
+        if (e.Pid == self && mineSet.count(e.Handle)) { type = e.TypeIndex; if (e.Object) objs.insert(e.Object); }
+    }
+    const ULONG danger = THREAD_SET_CONTEXT | THREAD_GET_CONTEXT | THREAD_SUSPEND_RESUME;
+    std::map<DWORD, ULONG> owners; std::map<DWORD, HANDLE> dupSrc; int dups = 0;
+    for (ULONG_PTR i = 0; type && i < hi->Count; i++) {
+        HENTRY& e = hi->Handles[i];
+        DWORD pid = (DWORD)e.Pid;
+        if (e.TypeIndex != type || pid == self || pid == t.pid || pid == 4 || pid == 0 || !(e.Access & danger)) continue;
+        bool match = false;
+        if (!objs.empty()) match = objs.count(e.Object) != 0;
+        else if (dups++ < 20000) {      // senza privilegi gli indirizzi kernel sono nascosti: si duplica l'handle e si chiede a chi appartiene il thread
+            auto it = dupSrc.find(pid);
+            if (it == dupSrc.end()) it = dupSrc.insert({ pid, OpenProcess(PROCESS_DUP_HANDLE, FALSE, pid) }).first;
+            HANDLE dup = nullptr;
+            if (it->second && DuplicateHandle(it->second, (HANDLE)e.Handle, GetCurrentProcess(), &dup, THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0)) {
+                match = GetProcessIdOfThread(dup) == t.pid;
+                CloseHandle(dup);
+            }
+        }
+        if (match) owners[pid] |= e.Access;
+    }
+    for (auto& d : dupSrc) if (d.second) CloseHandle(d.second);
+    for (auto h : mine) CloseHandle(h);
+
+    auto procs = ProcessList();
+    std::wstring win = Lower(WinDir()) + L"\\";
+    for (auto& [pid, access] : owners) {
+        std::wstring path = ProcPath(pid), name = procs.count(pid) ? procs[pid] : L"<sconosciuto>";
+        if (path.empty()) continue;                                              // processi protetti di Windows (csrss ha handle su ogni thread)
+        SigState s = FileSig(path);
+        if (s == SIG_TRUSTED && Lower(path).compare(0, win.size(), win) == 0) continue;
+        bool hijack = (access & THREAD_SET_CONTEXT) != 0;
+        std::wstring rights = std::wstring(hijack ? L"SET_CONTEXT (può dirottare l'esecuzione) " : L"") + ((access & THREAD_GET_CONTEXT) ? L"GET_CONTEXT " : L"") + ((access & THREAD_SUSPEND_RESUME) ? L"SUSPEND_RESUME " : L"");
+        Report(s == SIG_TRUSTED ? S_LOW : hijack ? S_CRITICAL : S_HIGH, L"HANDLE", F(L"%s (pid %lu, %s) ha un handle sui thread del processo", name.c_str(), pid, SigText(s)), path + L" | diritti: " + rights);
     }
 }
 
@@ -2180,6 +2264,234 @@ static void CheckAllProcessesInjection(DWORD gamePid) {
         denied && !g_elevated ? L"riesegui come amministratore per analizzare anche i processi di sistema" : L"");
 }
 
+// ───────────────────────────── 20. handle sospetti in tutto il sistema ─────────────────────────────
+// Un cheat external che non apre il gioco direttamente passa da altrove: dalla memoria fisica, oppure da un driver
+// vulnerabile a cui manda comandi. In entrambi i casi deve tenere aperto un handle, e quello si vede.
+
+// nome di un oggetto del kernel, letto in un thread a parte: su certe pipe la richiesta non ritorna mai
+static struct { HANDLE thread, go, done, h; BYTE buf[2048]; bool ok; } g_nameWorker;
+static DWORD WINAPI NameWorkerProc(LPVOID) {
+    for (;;) {
+        WaitForSingleObject(g_nameWorker.go, INFINITE);
+        ULONG ret = 0;
+        g_nameWorker.ok = NtQueryObject(g_nameWorker.h, (OBJECT_INFORMATION_CLASS)1, g_nameWorker.buf, sizeof(g_nameWorker.buf) - 2, &ret) >= 0;
+        SetEvent(g_nameWorker.done);
+    }
+}
+static std::wstring ObjectNameTimed(HANDLE h) {
+    if (!g_nameWorker.go) { g_nameWorker.go = CreateEventW(nullptr, FALSE, FALSE, nullptr); g_nameWorker.done = CreateEventW(nullptr, FALSE, FALSE, nullptr); }
+    if (!g_nameWorker.thread) g_nameWorker.thread = CreateThread(nullptr, 0, NameWorkerProc, nullptr, 0, nullptr);
+    g_nameWorker.h = h; SetEvent(g_nameWorker.go);
+    if (WaitForSingleObject(g_nameWorker.done, 150) != WAIT_OBJECT_0) {      // bloccato: si abbandona il thread e se ne crea uno nuovo alla prossima richiesta
+        TerminateThread(g_nameWorker.thread, 0); CloseHandle(g_nameWorker.thread); g_nameWorker.thread = nullptr;
+        return L"";
+    }
+    if (!g_nameWorker.ok) return L"";
+    auto us = (UNICODE_STRING*)g_nameWorker.buf;
+    return us->Buffer ? std::wstring(us->Buffer, us->Length / 2) : L"";
+}
+
+// dispositivi creati dai driver vulnerabili più usati per leggere/scrivere memoria: restituisce il driver, o nullptr
+static const wchar_t* MatchVulnDevice(const std::wstring& nameLower) {
+    static const struct { const wchar_t* dev; const wchar_t* what; } devs[] = {
+        { L"\\device\\nal", L"iqvw64e.sys (Intel, usato da kdmapper)" }, { L"\\device\\rtcore64", L"RTCore64.sys (MSI Afterburner)" }, { L"\\device\\gio", L"gdrv.sys (Gigabyte)" },
+        { L"\\device\\winring0", L"WinRing0" }, { L"\\device\\dbutil", L"dbutil (Dell)" }, { L"\\device\\asio", L"AsIO (Asus)" }, { L"\\device\\asusgio", L"AsusGIO" },
+        { L"\\device\\eneio", L"EneIo" }, { L"\\device\\enetechio", L"EneTechIo" }, { L"\\device\\inpoutx64", L"inpoutx64" }, { L"\\device\\physmem", L"physmem" },
+        { L"\\device\\phymem", L"phymem" }, { L"\\device\\kprocesshacker", L"KProcessHacker" }, { L"\\device\\cpuz", L"cpuz" }, { L"\\device\\mhyprot", L"mhyprot2 (anti-cheat abusabile)" },
+        { L"\\device\\cedriver", L"dbk64.sys (Cheat Engine)" }, { L"\\device\\dbk", L"dbk64.sys (Cheat Engine)" }, { L"\\device\\msio", L"MsIo" }, { L"\\device\\glckio", L"GLCKIo" },
+        { L"\\device\\atillk", L"atillk64 (ATI)" }, { L"\\device\\speedfan", L"speedfan" }, { L"\\device\\htsysm", L"capcom.sys" }, { L"\\device\\echodrv", L"echo_driver" },
+        { L"\\device\\amifldrv", L"amifldrv (AMI)" }, { L"\\device\\directio", L"DirectIo" }, { L"\\device\\zemana", L"zam64 (Zemana)" }, { L"\\device\\blackbone", L"BlackBone" },
+    };
+    for (auto& d : devs) if (nameLower.compare(0, wcslen(d.dev), d.dev) == 0) return d.what;
+    return nullptr;
+}
+
+static void CheckSuspiciousHandles() {
+    // un handle di ciascun tipo, nostro, per sapere che numero ha quel tipo in questa versione di Windows
+    HANDLE mySec = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 4096, nullptr);
+    HANDLE myFile = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    std::vector<BYTE> buf;
+    if (!mySec || myFile == INVALID_HANDLE_VALUE || !QuerySystem(SysExtendedHandleInfo, buf)) { Report(S_INFO, L"HANDLE", L"Audit degli handle di sistema non disponibile"); return; }
+    HINFO* hi = (HINFO*)buf.data();
+    DWORD self = GetCurrentProcessId(); USHORT secType = 0, fileType = 0;
+    for (ULONG_PTR i = 0; i < hi->Count; i++) {
+        HENTRY& e = hi->Handles[i];
+        if (e.Pid != self) continue;
+        if (e.Handle == (ULONG_PTR)mySec) secType = e.TypeIndex;
+        if (e.Handle == (ULONG_PTR)myFile) fileType = e.TypeIndex;
+    }
+    CloseHandle(mySec); CloseHandle(myFile);
+
+    auto procs = ProcessList();
+    std::wstring win = Lower(WinDir()) + L"\\";
+    struct Owner { int audit = -1; HANDLE src = nullptr; std::wstring path; };     // audit: -1 da decidere, 0 attendibile, 1 da controllare
+    std::map<DWORD, Owner> owners; std::set<std::wstring> reported;
+    int audited = 0, examined = 0;
+    for (ULONG_PTR i = 0; i < hi->Count && examined < 40000; i++) {
+        HENTRY& e = hi->Handles[i];
+        DWORD pid = (DWORD)e.Pid;
+        if ((e.TypeIndex != secType && e.TypeIndex != fileType) || pid == self || pid == 4 || pid == 0) continue;
+        Owner& o = owners[pid];
+        if (o.audit < 0) {
+            o.path = ProcPath(pid);
+            std::wstring lp = Lower(o.path);
+            // i programmi firmati installati in Windows o in Program Files non si controllano: sono migliaia di handle legittimi
+            bool trusted = o.path.empty() || (FileSig(o.path) == SIG_TRUSTED && (lp.compare(0, win.size(), win) == 0 || Contains(lp, L"\\program files")));
+            o.audit = trusted ? 0 : 1;
+            if (o.audit) { o.src = OpenProcess(PROCESS_DUP_HANDLE, FALSE, pid); audited++; }
+        }
+        if (o.audit != 1 || !o.src) continue;
+        // combinazioni di diritti tipiche delle pipe su cui la lettura del nome si blocca
+        if (e.TypeIndex == fileType && (e.Access == 0x0012019F || e.Access == 0x001A019F || e.Access == 0x00120189 || e.Access == 0x00100000)) continue;
+        HANDLE dup = nullptr;
+        if (!DuplicateHandle(o.src, (HANDLE)e.Handle, GetCurrentProcess(), &dup, 0, FALSE, 0)) continue;
+        examined++;
+        std::wstring name = Lower(ObjectNameTimed(dup));
+        CloseHandle(dup);
+        if (name.empty()) continue;
+        std::wstring pname = procs.count(pid) ? procs[pid] : L"?";
+        if (e.TypeIndex == secType && name == L"\\device\\physicalmemory") {
+            if (reported.insert(F(L"%lu|pm", pid)).second)
+                Report(S_CRITICAL, L"HANDLE", F(L"%s (pid %lu) ha un handle sulla memoria fisica del PC", pname.c_str(), pid), o.path + L" | \\Device\\PhysicalMemory: legge e scrive la memoria di qualsiasi processo senza aprirlo");
+        } else if (e.TypeIndex == fileType) {
+            if (const wchar_t* drv = MatchVulnDevice(name))
+                if (reported.insert(F(L"%lu|%s", pid, drv)).second)
+                    Report(S_CRITICAL, L"HANDLE", F(L"%s (pid %lu) tiene aperto un driver vulnerabile: %s", pname.c_str(), pid, drv), o.path + L" | dispositivo " + name + L" | è il canale con cui un programma non firmato ottiene accesso al kernel");
+        }
+    }
+    for (auto& [pid, o] : owners) if (o.src) CloseHandle(o.src);
+    Report(S_INFO, L"HANDLE", F(L"Audit degli handle: %d processi non attendibili, %d handle di file e sezioni esaminati", audited, examined));
+}
+
+// ───────────────────────────── 21. processi camuffati (spoofing) ─────────────────────────────
+
+static const wchar_t* kSystemNames[] = { L"svchost.exe", L"csrss.exe", L"lsass.exe", L"explorer.exe", L"dwm.exe", L"conhost.exe", L"runtimebroker.exe", L"services.exe",
+    L"winlogon.exe", L"taskhostw.exe", L"sihost.exe", L"ctfmon.exe", L"smss.exe", L"wininit.exe", L"spoolsv.exe", L"fontdrvhost.exe", L"dllhost.exe", L"audiodg.exe",
+    L"searchindexer.exe", L"taskmgr.exe", L"rundll32.exe", L"wmiprvse.exe", L"lsaiso.exe" };     // solo processi che stanno SEMPRE nella cartella di Windows (Defender no: sta in ProgramData)
+
+// 0 = nome qualsiasi, 1 = identico a un componente di Windows, 2 = quasi identico (una lettera di differenza)
+static int SystemNameMatch(const std::wstring& nameLower, std::wstring* which = nullptr) {
+    for (auto s : kSystemNames) {
+        std::wstring sys = s;
+        if (nameLower == sys) { if (which) *which = sys; return 1; }
+        size_t a = nameLower.size(), b = sys.size();
+        if (a + 1 < b || b + 1 < a || a < 8) continue;
+        // distanza di modifica <= 1: una lettera cambiata, aggiunta o tolta (svch0st.exe, lsasss.exe, scvhost.exe non conta: sono due scambi)
+        size_t i = 0; while (i < a && i < b && nameLower[i] == sys[i]) i++;
+        size_t ra = a, rb = b; while (ra > i && rb > i && nameLower[ra - 1] == sys[rb - 1]) { ra--; rb--; }
+        if (ra - i <= 1 && rb - i <= 1) { if (which) *which = sys; return 2; }
+    }
+    return 0;
+}
+// processi che non lanciano mai programmi dell'utente: averli come padre significa che il padre è stato falsificato
+static bool IsImpossibleParent(const std::wstring& parentLower) {
+    static const wchar_t* never[] = { L"lsass.exe", L"csrss.exe", L"smss.exe", L"wininit.exe", L"lsaiso.exe", L"fontdrvhost.exe", L"dwm.exe", L"audiodg.exe", L"winlogon.exe" };
+    for (auto n : never) if (parentLower == n) return true;
+    return false;
+}
+static std::wstring VersionString(const std::wstring& path, const wchar_t* field) {
+    DWORD dummy, size = GetFileVersionInfoSizeW(path.c_str(), &dummy);
+    if (!size) return L"";
+    std::vector<BYTE> data(size);
+    if (!GetFileVersionInfoW(path.c_str(), 0, size, data.data())) return L"";
+    struct { WORD lang, cp; }* tr = nullptr; UINT len = 0;
+    if (!VerQueryValueW(data.data(), L"\\VarFileInfo\\Translation", (void**)&tr, &len) || len < 4) return L"";
+    wchar_t* val = nullptr;
+    if (!VerQueryValueW(data.data(), F(L"\\StringFileInfo\\%04x%04x\\%s", tr->lang, tr->cp, field).c_str(), (void**)&val, &len) || !val) return L"";
+    return val;
+}
+
+static void CheckProcessSpoofing() {
+    std::wstring win = Lower(WinDir()) + L"\\";
+    struct P { DWORD pid, ppid; std::wstring name; };
+    std::vector<P> list; std::map<DWORD, std::wstring> names;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    PROCESSENTRY32W pe{ sizeof(pe) };
+    if (Process32FirstW(snap, &pe)) do { list.push_back({ pe.th32ProcessID, pe.th32ParentProcessID, pe.szExeFile }); names[pe.th32ProcessID] = pe.szExeFile; } while (Process32NextW(snap, &pe));
+    CloseHandle(snap);
+    auto created = [](DWORD pid) -> u64 {
+        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid); FILETIME c{}, e, k, u;
+        if (!h) return 0;
+        GetProcessTimes(h, &c, &e, &k, &u); CloseHandle(h);
+        return ((u64)c.dwHighDateTime << 32) | c.dwLowDateTime;
+    };
+    int checked = 0;
+    for (auto& p : list) {
+        if (p.pid == 0 || p.pid == 4 || p.pid == GetCurrentProcessId()) continue;
+        std::wstring path = ProcPath(p.pid), ln = Lower(p.name), lp = Lower(path);
+        if (path.empty()) continue;
+        checked++;
+        SigState sig = FileSig(path);
+        bool inWin = lp.compare(0, win.size(), win) == 0, windowsOwn = inWin && sig == SIG_TRUSTED;
+        std::wstring tag = F(L"%s (pid %lu)", p.name.c_str(), p.pid);
+
+        // 1) nome di un componente di Windows, ma non è lui
+        std::wstring which;
+        int nm = SystemNameMatch(ln, &which);
+        if (nm == 1 && !windowsOwn)
+            Report(S_CRITICAL, L"SPOOF", F(L"%s si spaccia per un componente di Windows", tag.c_str()), F(L"%s | %s | il vero %s sta nella cartella di Windows ed è firmato Microsoft", path.c_str(), SigText(sig), which.c_str()));
+        else if (nm == 2 && sig != SIG_TRUSTED)      // un programma firmato può chiamarsi "service.exe" legittimamente
+            Report(S_HIGH, L"SPOOF", F(L"%s ha un nome quasi identico a %s", tag.c_str(), which.c_str()), path + L" | " + SigText(sig) + L" | nome scelto per confondersi nell'elenco dei processi");
+
+        // 2) il file dell'eseguibile non esiste più
+        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND)
+            Report(S_HIGH, L"SPOOF", F(L"%s è in esecuzione ma il suo file non esiste più su disco", tag.c_str()), path + L" | cancellato o rinominato dopo l'avvio per non lasciare tracce");
+
+        // 3) processo padre impossibile
+        if (!windowsOwn && names.count(p.ppid) && IsImpossibleParent(Lower(names[p.ppid]))) {
+            u64 pc = created(p.ppid), cc = created(p.pid);
+            if (!pc || !cc || pc <= cc)      // se il "padre" è nato dopo il figlio, quel PID è stato semplicemente riutilizzato
+                Report(S_HIGH, L"SPOOF", F(L"%s risulta figlio di %s, che non avvia mai programmi", tag.c_str(), names[p.ppid].c_str()), path + L" | processo padre falsificato (PPID spoofing) per sembrare parte del sistema");
+        }
+
+        // 4) tool noto rinominato: il nome originale resta scritto dentro il file
+        if (!inWin) {
+            std::wstring orig = Lower(VersionString(path, L"OriginalFilename")), prod = Lower(VersionString(path, L"ProductName")), inner = Lower(VersionString(path, L"InternalName"));
+            for (auto f : { &orig, &prod, &inner })
+                if (!f->empty() && IsTraceName(*f) && !IsTraceName(ln)) {
+                    Report(S_HIGH, L"SPOOF", F(L"%s è un tool noto rinominato: in origine \"%s\"", tag.c_str(), f->c_str()), path);
+                    break;
+                }
+        }
+
+        // 5) identità dichiarata dal processo (PEB) contro quella reale, e immagine principale sostituita (hollowing)
+        HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, p.pid);
+        if (!h) continue;
+        BOOL wow = FALSE; IsWow64Process(h, &wow);
+        PROCESS_BASIC_INFORMATION pbi{}; ULONG ret = 0;
+        auto rd = [&](u64 a, void* b, SIZE_T n) { SIZE_T got = 0; return ReadProcessMemory(h, (LPCVOID)a, b, n, &got) && got == n; };
+        u64 peb = 0, imageBase = 0, params = 0;
+        if (!wow && NtQueryInformationProcess(h, ProcessBasicInformation, &pbi, sizeof(pbi), &ret) >= 0 && (peb = (u64)pbi.PebBaseAddress) && rd(peb + 0x10, &imageBase, 8) && rd(peb + 0x20, &params, 8)) {
+            struct { USHORT len, max; ULONG pad; u64 buf; } us{};
+            wchar_t decl[600] = {};
+            if (params && rd(params + 0x60, &us, sizeof(us)) && us.buf && us.len && us.len < sizeof(decl) - 2 && rd(us.buf, decl, us.len)) {
+                std::wstring declared = Lower(BaseName(decl));
+                if (!declared.empty() && declared != Lower(BaseName(path)))
+                    Report(S_HIGH, L"SPOOF", F(L"%s dichiara di essere \"%s\"", tag.c_str(), BaseName(decl).c_str()), F(L"reale: %s | dichiarato: %s | il processo ha riscritto la propria identità in memoria (PEB spoofing)", path.c_str(), decl));
+            }
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (imageBase && VirtualQueryEx(h, (LPCVOID)imageBase, &mbi, sizeof(mbi)) == sizeof(mbi)) {
+                wchar_t mapped[1024] = L"";
+                if (mbi.Type != MEM_IMAGE)
+                    Report(S_CRITICAL, L"SPOOF", F(L"%s: l'eseguibile in memoria non è più il file da cui è partito (process hollowing)", tag.c_str()), F(L"%s | l'immagine principale a 0x%llX è memoria %s", path.c_str(), imageBase, mbi.Type == MEM_PRIVATE ? L"privata" : L"mappata"));
+                else if (GetMappedFileNameW(h, (LPVOID)imageBase, mapped, 1024) && Lower(BaseName(DeviceToDos(mapped))) != Lower(BaseName(path)))
+                    Report(S_HIGH, L"SPOOF", F(L"%s: l'immagine principale in memoria appartiene a un altro file", tag.c_str()), F(L"dichiarato: %s | mappato: %s", path.c_str(), DeviceToDos(mapped).c_str()));
+            }
+        }
+        // 6) programma non firmato che gira come SYSTEM nella sessione dell'utente
+        HANDLE tok; DWORD session = 0;
+        if (sig != SIG_TRUSTED && ProcessIdToSessionId(p.pid, &session) && session != 0 && OpenProcessToken(h, TOKEN_QUERY, &tok)) {
+            BYTE tb[128]; DWORD cb = 0;
+            if (GetTokenInformation(tok, TokenUser, tb, sizeof(tb), &cb) && IsWellKnownSid(((TOKEN_USER*)tb)->User.Sid, WinLocalSystemSid))
+                Report(S_HIGH, L"SPOOF", F(L"%s gira come SYSTEM nella sessione dell'utente ed è %s", tag.c_str(), SigText(sig)), path + L" | privilegi di sistema ottenuti rubando un token: tipico dei loader di driver");
+            CloseHandle(tok);
+        }
+        CloseHandle(h);
+    }
+    Report(S_INFO, L"SPOOF", F(L"%d processi controllati per identità falsificata", checked));
+}
+
 // ───────────────────────────── main ─────────────────────────────
 
 static DWORD FindTarget(const std::wstring& arg) {
@@ -2214,6 +2526,7 @@ static void ScanTarget(Target& t, bool quiet) {
     CheckIntegrity(t);
     if (!quiet) Section(L"Handle esterni sul processo");
     CheckHandles(t);
+    CheckThreadHandles(t);
     if (!quiet) Section(L"Overlay / debugger / tool");
     CheckOverlays(t); CheckDebugger(t); CheckTools(); CheckStreamproofWindows();
 }
@@ -2376,6 +2689,17 @@ static int RunLogicTests() {
     BYTE junk[5] = { 1, 0, 0, 0, 0xFF };
     check(!ParseBootOption(junk, sizeof(junk), bd, bp), L"Boot: voce corrotta -> scartata senza letture fuori buffer");
 
+    // processi camuffati e dispositivi di driver vulnerabili
+    std::wstring wh;
+    check(SystemNameMatch(L"svchost.exe") == 1 && SystemNameMatch(L"svch0st.exe", &wh) == 2 && wh == L"svchost.exe" && SystemNameMatch(L"lsasss.exe") == 2 && SystemNameMatch(L"expiorer.exe") == 2,
+        L"Spoof: nomi identici o quasi identici a componenti di Windows -> riconosciuti");
+    check(SystemNameMatch(L"chrome.exe") == 0 && SystemNameMatch(L"fivem.exe") == 0 && SystemNameMatch(L"host.exe") == 0 && SystemNameMatch(L"gtaservice.exe") == 0,
+        L"Spoof: nomi normali -> ignorati");
+    check(IsImpossibleParent(L"lsass.exe") && IsImpossibleParent(L"csrss.exe") && !IsImpossibleParent(L"explorer.exe") && !IsImpossibleParent(L"svchost.exe") && !IsImpossibleParent(L"services.exe"),
+        L"Spoof: processi padre impossibili");
+    check(MatchVulnDevice(L"\\device\\nal") && MatchVulnDevice(L"\\device\\rtcore64") && MatchVulnDevice(L"\\device\\winring0_1_2_0") && !MatchVulnDevice(L"\\device\\harddiskvolume3\\windows") && !MatchVulnDevice(L"\\device\\namedpipe\\x"),
+        L"Handle: dispositivi dei driver vulnerabili");
+
     check(DomainMatches(L"sync.xenora.cc", L"xenora.cc") && DomainMatches(L"xenora.cc", L"xenora.cc") && !DomainMatches(L"notxenora.cc", L"xenora.cc") && !DomainMatches(L"xenora.cc.example.com", L"xenora.cc"),
         L"Firme: confronto dei domini (sottodomini sì, nomi simili no)");
 
@@ -2492,6 +2816,9 @@ int wmain(int argc, wchar_t** argv) {
     CheckOverlayHosts(haveTarget ? t.pid : 0);
     Section(L"Generic Injection: tutti i processi");
     CheckAllProcessesInjection(haveTarget ? t.pid : 0);
+    Section(L"Handle sospetti e processi camuffati");
+    CheckSuspiciousHandles();
+    CheckProcessSpoofing();
 
     int counts[5] = {}, score = 0;
     static const int weight[] = { 0, 1, 5, 25, 100 };

@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include <tlhelp32.h>
+#include <intrin.h>
 #pragma comment(lib, "user32.lib")
 
 static DWORD WINAPI Sleeper(LPVOID) { Sleep(INFINITE); return 0; }
@@ -29,13 +31,32 @@ static int OverlayMode(DWORD pid) {
     SetLayeredWindowAttributes(w, 0, 1, LWA_ALPHA);
     SetWindowDisplayAffinity(w, WDA_EXCLUDEFROMCAPTURE);
     HANDLE h = OpenProcess(PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, pid);
-    printf("overlay pronto, handle %p\n", (void*)h); fflush(stdout);
+    // handle su un thread del bersaglio con il diritto di cambiarne il contesto (thread hijacking); non viene usato
+    HANDLE th = nullptr;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    THREADENTRY32 te{ sizeof(te) };
+    if (Thread32First(snap, &te)) do {
+        if (te.th32OwnerProcessID == pid) { th = OpenThread(THREAD_SET_CONTEXT | THREAD_GET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID); break; }
+    } while (Thread32Next(snap, &te));
+    CloseHandle(snap);
+    printf("overlay pronto, handle %p, thread %p\n", (void*)h, (void*)th); fflush(stdout);
     Pump();
     return 0;
 }
 
 int main(int argc, char** argv) {
     if (argc >= 3 && !strcmp(argv[1], "--overlay")) return OverlayMode(strtoul(argv[2], nullptr, 10));
+    // "--idle": non fa nulla (serve quando il file viene copiato con il nome di un processo di sistema)
+    if (argc >= 2 && !strcmp(argv[1], "--idle")) { Sleep(INFINITE); return 0; }
+    // "--pebspoof": riscrive nel proprio PEB il percorso dell'eseguibile per farsi passare per un altro programma
+    if (argc >= 2 && !strcmp(argv[1], "--pebspoof")) {
+        BYTE* peb = (BYTE*)__readgsqword(0x60);
+        BYTE* params = *(BYTE**)(peb + 0x20);
+        USHORT* len = (USHORT*)(params + 0x60); wchar_t* buf = *(wchar_t**)(params + 0x68);
+        const wchar_t fake[] = L"C:\\Windows\\System32\\notepad.exe";
+        if (sizeof(fake) <= len[1]) { memcpy(buf, fake, sizeof(fake)); len[0] = sizeof(fake) - sizeof(wchar_t); }
+        Sleep(INFINITE); return 0;
+    }
 
     // 1) "manual map": copia della propria immagine PE in memoria privata eseguibile
     BYTE* self = (BYTE*)GetModuleHandleW(nullptr);
