@@ -44,10 +44,30 @@ int main(int argc, char** argv) {
     BYTE* map = (BYTE*)VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     memcpy(map, self, size);
 
-    // 2) allocazione con header assenti e layout a sezioni (RX + RW)
-    BYTE* erased = (BYTE*)VirtualAlloc(nullptr, 0x6000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    // 2) "manual map con header cancellati": altra copia dell'immagine, prima pagina azzerata, solo .text eseguibile
+    BYTE* erased = (BYTE*)VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     DWORD old;
-    VirtualProtect(erased + 0x1000, 0x2000, PAGE_EXECUTE_READ, &old);
+    memcpy(erased, self, size);
+    IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; i++)
+        if (sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) VirtualProtect(erased + sec[i].VirtualAddress, sec[i].Misc.VirtualSize, PAGE_EXECUTE_READ, &old);
+    SecureZeroMemory(erased, 0x1000);
+
+    // 2b) "module stomping": una DLL di sistema mappata ma mai eseguita (nessun DllMain), con 16 pagine di codice
+    //     sovrascritte; le ultime 4 restano anche scrivibili ed eseguibili
+    if (HMODULE victim = LoadLibraryExW(L"winmm.dll", nullptr, DONT_RESOLVE_DLL_REFERENCES)) {
+        BYTE* vb = (BYTE*)victim;
+        auto vnt = (IMAGE_NT_HEADERS*)(vb + ((IMAGE_DOS_HEADER*)vb)->e_lfanew);
+        IMAGE_SECTION_HEADER* vs = IMAGE_FIRST_SECTION(vnt);
+        for (WORD i = 0; i < vnt->FileHeader.NumberOfSections; i++) {
+            if (!(vs[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) || vs[i].Misc.VirtualSize < 0x12000) continue;
+            BYTE* code = vb + vs[i].VirtualAddress + 0x1000;
+            VirtualProtect(code, 0x10000, PAGE_EXECUTE_READWRITE, &old);
+            memset(code, 0xCC, 0x10000);
+            VirtualProtect(code, 0xC000, PAGE_EXECUTE_READ, &old);
+            break;
+        }
+    }
 
     // 3) thread che parte da memoria privata (stub: mov rax, Sleeper; jmp rax)
     BYTE* stub = (BYTE*)VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);

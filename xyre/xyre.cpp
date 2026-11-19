@@ -368,6 +368,11 @@ static void LoadModules(Target& t) {
         L"v8.dll", L"libcef.dll", L"chrome_elf.dll", L"jscript9.dll", L"chakra", L"luajit", L"lua51.dll", L"xul.dll", L"node.dll" };
     t.jit = false;
     for (auto& m : t.mods) { std::wstring n = Lower(m.name); for (auto j : jitMods) if (Contains(n, j)) t.jit = true; }
+    // motori che generano codice a runtime ma non hanno una DLL dedicata: Qt QML, e Chromium/Electron compilati dentro l'exe
+    static const wchar_t* jitMods2[] = { L"qt6qml", L"qt5qml", L"webengine", L"electron", L"mscoree.dll", L"python3", L"hermes", L"webview2", L"msedge" };
+    for (auto& m : t.mods) { std::wstring n = Lower(m.name); for (auto j : jitMods2) if (Contains(n, j)) t.jit = true; }
+    for (auto f : { L"\\icudtl.dat", L"\\v8_context_snapshot.bin", L"\\snapshot_blob.bin" })
+        if (!t.dir.empty() && GetFileAttributesW((t.dir + f).c_str()) != INVALID_FILE_ATTRIBUTES) t.jit = true;
 }
 
 static void LoadRegions(Target& t) {
@@ -429,6 +434,49 @@ static void CheckModules(Target& t) {
 
 // ───────────────────────────── 2. memoria (manual map / shellcode) ─────────────────────────────
 
+// Cosa contiene un'allocazione privata eseguibile: distingue un trampolino di pochi byte da una DLL intera mappata a mano.
+struct MemTraits {
+    bool dosStub = false; int sectionNames = 0, apiNames = 0, cheatWords = 0, prologues = 0;
+    std::wstring apis, words;
+    std::wstring Describe() const {
+        std::wstring s = F(L" | contenuto: %d prologhi di funzione", prologues);
+        if (apiNames) s += F(L", %d nomi di API (%s)", apiNames, apis.c_str());
+        if (sectionNames) s += F(L", %d nomi di sezione PE", sectionNames);
+        if (dosStub) s += L", testo dell'intestazione DOS";
+        if (cheatWords) s += F(L", parole da cheat: %s", words.c_str());
+        return s;
+    }
+};
+static MemTraits AnalyzePrivateCode(const Target& t, const std::vector<std::pair<u64, u64>>& parts) {
+    MemTraits tr;
+    static const char* apis[] = { "LoadLibraryA", "LoadLibraryW", "GetProcAddress", "VirtualProtect", "GetAsyncKeyState", "ReadProcessMemory", "WriteProcessMemory",
+        "CreateToolhelp32Snapshot", "NtQueryVirtualMemory", "D3D11CreateDeviceAndSwapChain", "SetWindowsHookExW", "GetModuleHandleA" };
+    static const char* sections[] = { ".text\0\0", ".rdata\0", ".reloc\0", ".pdata\0" };
+    static const char* words[] = { "imgui", "aimbot", "triggerbot", "wallhack", "norecoil", "no recoil", "silent aim", "silentaim", "esp box", "skeleton esp", "magic bullet", "godmode" };
+    std::set<const char*> seenApi, seenSec, seenWord;
+    std::vector<BYTE> buf(0x10000), low;
+    u64 budget = 8ull << 20;        // al massimo 8 MB per allocazione
+    for (auto& [base, size] : parts) {
+        for (u64 o = 0; o < size && budget; o += buf.size()) {
+            SIZE_T n = (SIZE_T)std::min<u64>({ buf.size(), size - o, budget });
+            if (!t.Read(base + o, buf.data(), n)) continue;
+            budget -= n;
+            const BYTE* b = buf.data(); const BYTE* e = b + n;
+            auto has = [&](const BYTE* hb, const BYTE* he, const char* s, size_t l) { return std::search(hb, he, (const BYTE*)s, (const BYTE*)s + l) != he; };
+            if (!tr.dosStub && has(b, e, "This program cannot be run in DOS mode", 38)) tr.dosStub = true;
+            for (auto s : sections) if (!seenSec.count(s) && has(b, e, s, 7)) seenSec.insert(s);
+            for (auto s : apis) if (!seenApi.count(s) && has(b, e, s, strlen(s))) { seenApi.insert(s); if (seenApi.size() <= 3) tr.apis += (tr.apis.empty() ? L"" : L", ") + Wide(s); }
+            low.assign(b, e);
+            for (auto& c : low) if (c >= 'A' && c <= 'Z') c += 32;
+            for (auto s : words) if (!seenWord.count(s) && has(low.data(), low.data() + low.size(), s, strlen(s))) { seenWord.insert(s); tr.words += (tr.words.empty() ? L"" : L", ") + Wide(s); }
+            for (SIZE_T i = 0; i + 4 <= n; i++)     // inizi di funzione tipici del codice x64 compilato: sub rsp,N / mov [rsp+N],rbx
+                if (b[i] == 0x48 && ((b[i + 1] == 0x83 && b[i + 2] == 0xEC) || (b[i + 1] == 0x89 && b[i + 2] == 0x5C && b[i + 3] == 0x24))) tr.prologues++;
+        }
+    }
+    tr.sectionNames = (int)seenSec.size(); tr.apiNames = (int)seenApi.size(); tr.cheatWords = (int)seenWord.size();
+    return tr;
+}
+
 static void CheckMemory(Target& t) {
     int shown = 0, hidden = 0;
     auto emit = [&](Sev s, const std::wstring& title, const std::wstring& det) {
@@ -436,7 +484,7 @@ static void CheckMemory(Target& t) {
     };
 
     // per allocazione: protezioni presenti (serve per riconoscere un layout "da PE")
-    struct Alloc { u64 size = 0; bool exec = false, nonExec = false, pe = false; u64 execBase = 0; DWORD execProt = 0; u64 execSize = 0; };
+    struct Alloc { u64 size = 0; bool exec = false, nonExec = false, pe = false; u64 execBase = 0; DWORD execProt = 0; u64 execSize = 0; std::vector<std::pair<u64, u64>> parts; };
     std::map<u64, Alloc> privAllocs;
     std::set<u64> reportedImages;
 
@@ -445,6 +493,7 @@ static void CheckMemory(Target& t) {
         if (r.type == MEM_PRIVATE) {
             Alloc& a = privAllocs[r.allocBase];
             a.size += r.size;
+            if (!(r.protect & (PAGE_NOACCESS | PAGE_GUARD))) a.parts.push_back({ r.base, r.size });
             if (exec) { a.exec = true; a.execSize += r.size; if (!a.execBase) { a.execBase = r.base; a.execProt = r.protect; } }
             else if (!(r.protect & (PAGE_NOACCESS | PAGE_GUARD))) a.nonExec = true;
             if (r.base == r.allocBase) {
@@ -471,7 +520,26 @@ static void CheckMemory(Target& t) {
         }
     }
 
+    // molte allocazioni eseguibili distinte = un motore che genera codice (anche se non riconosciuto dal nome): un'iniezione ne crea poche
+    int execAllocs = 0;
+    for (auto& [base, a] : privAllocs) if (a.exec) execAllocs++;
+    bool manyExec = execAllocs >= 8;
     for (auto& [base, a] : privAllocs) {
+        MemTraits tr; std::wstring where = F(L"allocazione=0x%llX size=0x%llX codice=0x%llX (%s, 0x%llX byte)", base, a.size, a.execBase, ProtText(a.execProt).c_str(), a.execSize);
+        if (a.exec) tr = AnalyzePrivateCode(t, a.parts);
+        if (a.exec && tr.cheatWords >= (t.jit ? 2 : 1)) {
+            emit(S_CRITICAL, L"Codice in memoria privata con stringhe tipiche di un cheat", where + tr.Describe()); continue;
+        }
+        if (a.exec && !a.pe && (tr.dosStub || tr.sectionNames >= 2)) {
+            emit(S_CRITICAL, L"PE mappato a mano con intestazione cancellata solo in parte (ne restano i pezzi in memoria privata eseguibile)", where + tr.Describe()); continue;
+        }
+        // il codice generato a runtime (JIT) non contiene i nomi delle API di Windows: una DLL compilata sì
+        if (a.exec && !a.pe && tr.apiNames >= 2 && tr.prologues >= 20) {
+            emit(t.jit ? S_HIGH : S_CRITICAL, L"DLL compilata mappata a mano in memoria privata: intestazione cancellata, ma codice e nomi delle API sono ancora lì", where + tr.Describe()); continue;
+        }
+        if (a.exec && !a.pe && !t.jit && !manyExec && tr.prologues >= 40 && a.execSize >= 0x2000) {
+            emit(S_HIGH, L"Codice compilato in memoria privata, fuori da ogni modulo", where + tr.Describe()); continue;
+        }
         if (a.pe && a.exec) {
             emit(S_CRITICAL, L"PE manualmente mappato in memoria privata (header MZ/PE + pagine eseguibili)",
                 F(L"allocazione=0x%llX size=0x%llX", base, a.size));
@@ -490,6 +558,57 @@ static void CheckMemory(Target& t) {
         }
     }
     if (hidden) Report(S_INFO, L"MEMORIA", F(L"...altre %d regioni sospette di gravità minore non elencate", hidden));
+}
+
+// Module stomping: codice di una DLL legittima sovrascritto in memoria. Le pagine di codice di una DLL sono condivise
+// tra tutti i processi; quando un processo le modifica, Windows gliene dà una copia privata. Contare le pagine di
+// codice non più condivise rivela la sovrascrittura senza dover rileggere il file dal disco.
+static void CheckImageStomping(Target& t) {
+    for (auto& m : t.mods) {
+        std::vector<u64> pages; std::vector<std::pair<u64, DWORD>> execRegions;
+        for (auto& r : t.regions) {
+            if (r.type != MEM_IMAGE || r.allocBase != m.base || !IsExec(r.protect)) continue;
+            execRegions.push_back({ r.base, r.protect });
+            for (u64 a = r.base; a < r.base + r.size; a += 0x1000) pages.push_back(a);
+        }
+        if (pages.empty()) continue;
+        bool isMain = _wcsicmp(m.path.c_str(), t.path.c_str()) == 0;
+
+        // 1) sezioni di codice lasciate scrivibili: nel file non lo sono
+        BYTE hdr[0x1000];
+        if (t.Read(m.base, hdr, sizeof(hdr)) && hdr[0] == 'M' && hdr[1] == 'Z') {
+            LONG lf = *(LONG*)(hdr + 0x3C);
+            if (lf > 0 && lf < 0xE00 && *(DWORD*)(hdr + lf) == IMAGE_NT_SIGNATURE) {
+                auto nt = (IMAGE_NT_HEADERS64*)(hdr + lf);
+                auto sec = IMAGE_FIRST_SECTION(nt); WORD ns = nt->FileHeader.NumberOfSections;
+                if ((BYTE*)(sec + ns) <= hdr + sizeof(hdr))
+                    for (auto& [rb, prot] : execRegions) {
+                        if ((prot & 0xFF) != PAGE_EXECUTE_READWRITE && (prot & 0xFF) != PAGE_EXECUTE_WRITECOPY) continue;
+                        DWORD rva = (DWORD)(rb - m.base);
+                        for (WORD i = 0; i < ns; i++)
+                            if (rva >= sec[i].VirtualAddress && rva < sec[i].VirtualAddress + std::max<DWORD>(sec[i].Misc.VirtualSize, 1) && !(sec[i].Characteristics & IMAGE_SCN_MEM_WRITE)) {
+                                char nm[9] = {}; memcpy(nm, sec[i].Name, 8);
+                                Report(isMain ? S_MEDIUM : S_HIGH, L"STOMPING", F(L"Sezione di codice resa scrivibile in memoria: %s (%S)", m.name.c_str(), nm),
+                                    F(L"0x%llX prot=%s | nel file la sezione è di sola esecuzione: qualcuno ha cambiato i permessi per modificarla", rb, ProtText(prot).c_str()));
+                                break;
+                            }
+                    }
+            }
+        }
+
+        // 2) pagine di codice non più condivise
+        size_t stride = pages.size() > 8192 ? pages.size() / 8192 + 1 : 1;
+        std::vector<PSAPI_WORKING_SET_EX_INFORMATION> ws;
+        for (size_t i = 0; i < pages.size(); i += stride) { PSAPI_WORKING_SET_EX_INFORMATION w{}; w.VirtualAddress = (PVOID)pages[i]; ws.push_back(w); }
+        if (!QueryWorkingSetEx(t.h, ws.data(), (DWORD)(ws.size() * sizeof(ws[0])))) continue;
+        size_t valid = 0, priv = 0; u64 first = 0;
+        for (auto& w : ws) if (w.VirtualAttributes.Valid) { valid++; if (!w.VirtualAttributes.Shared) { if (!priv) first = (u64)w.VirtualAddress; priv++; } }
+        priv *= stride;
+        // pochi hook modificano 1-3 pagine (overlay, antivirus): si segnala solo una sovrascrittura estesa
+        if (priv >= 8 || (valid >= 8 && priv * 2 > valid * stride))
+            Report(isMain ? S_LOW : S_HIGH, L"STOMPING", F(L"Codice di %s sovrascritto in memoria (module stomping): circa %zu pagine modificate", m.name.c_str(), priv),
+                F(L"%s | prima pagina modificata 0x%llX%s", m.path.c_str(), first, isMain ? L" | è l'eseguibile principale: può essere un packer o una protezione" : L" | una DLL usata come contenitore per codice estraneo"));
+    }
 }
 
 // ───────────────────────────── 3. thread ─────────────────────────────
@@ -1539,6 +1658,7 @@ static void CheckOverlayHosts(DWORD gamePid) {
             if (ms != SIG_TRUSTED) Report(S_HIGH, L"OVERLAYHOST", F(L"Modulo %s caricato nell'host overlay: %s", SigText(ms), m.name.c_str()), m.path);
         }
         CheckMemory(t);
+        CheckImageStomping(t);
         CheckThreads(t);
         CheckHandles(t);
         g_ctx.clear(); g_minSev = S_INFO;
@@ -2051,6 +2171,7 @@ static void CheckAllProcessesInjection(DWORD gamePid) {
         g_minSev = watched ? S_HIGH : S_CRITICAL;      // negli altri processi solo i segnali certi, per non annegare nel rumore
         g_strictRwx = watched;
         CheckMemory(t);
+        CheckImageStomping(t);
         CheckThreads(t);
         g_ctx.clear(); g_minSev = S_INFO; g_strictRwx = false;
         CloseHandle(t.h);
@@ -2086,6 +2207,7 @@ static void ScanTarget(Target& t, bool quiet) {
     CheckUnloadedModules(t);
     if (!quiet) Section(L"Processo: memoria (manual map / shellcode)");
     CheckMemory(t);
+    CheckImageStomping(t);
     if (!quiet) Section(L"Processo: thread");
     CheckThreads(t);
     if (!quiet) Section(L"Processo: integrità del codice (hook / patch)");
