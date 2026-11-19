@@ -109,6 +109,7 @@ static bool Contains(const std::wstring& hay, const wchar_t* needle) {
 
 static std::wstring g_ctx;          // prefisso del titolo (es. il processo host che si sta analizzando)
 static Sev g_minSev = S_INFO;       // sotto questa gravità non si segnala (usato per gli host overlay, molto rumorosi)
+static bool g_strictRwx = false;    // nei processi di sistema la memoria privata RWX è già di per sé un segnale forte
 
 static void Report(Sev sev, const wchar_t* cat, const std::wstring& titleIn, const std::wstring& detail = L"") {
     if (sev < g_minSev) return;
@@ -479,6 +480,10 @@ static void CheckMemory(Target& t) {
         } else if (a.exec && a.nonExec && a.size >= 0x3000) {
             emit(t.jit ? S_MEDIUM : S_HIGH, L"Allocazione privata con layout da PE (sezioni X + R/RW): tipico manual map con header cancellati",
                 F(L"allocazione=0x%llX size=0x%llX codice=0x%llX (%s, 0x%llX byte)%s", base, a.size, a.execBase, ProtText(a.execProt).c_str(), a.execSize, t.jit ? L"  [runtime JIT presente: possibile falso positivo]" : L""));
+        } else if (a.exec && g_strictRwx && !t.jit && (a.execProt & 0xFF) == PAGE_EXECUTE_READWRITE && a.execSize > 0x1000) {
+            // una sola pagina RWX è la dimensione dei trampolini degli hook di programmi legittimi (shell alternative, overlay): non basta
+            emit(S_HIGH, L"Memoria privata RWX in un processo di sistema: area tipica del codice iniettato da un driver",
+                F(L"0x%llX size=0x%llX | i processi di Windows non creano memoria scrivibile ed eseguibile insieme", a.execBase, a.execSize));
         } else if (a.exec) {
             emit(t.jit ? S_LOW : S_MEDIUM, L"Memoria privata eseguibile (shellcode / trampolino / JIT)",
                 F(L"0x%llX size=0x%llX prot=%s", a.execBase, a.execSize, ProtText(a.execProt).c_str()));
@@ -1771,9 +1776,75 @@ static std::string AuthenticodeSha256(const std::wstring& path) {
     return Sha256Hex(h.data(), h.size());
 }
 
+// Analisi del contenuto di un binario EFI non Microsoft: cosa porta dentro. Restituisce true se è anomalo.
+// Un loader EFI di cheat deve portare con sé il driver da mappare e conoscere i nomi delle funzioni del kernel:
+// vale per qualunque cheat di questo tipo, anche ricompilato o mai visto prima.
+static bool ClassifyEfiContent(const std::vector<BYTE>& d, Sev& sev, std::wstring& why) {
+    int drivers = 0, userMods = 0;
+    for (size_t o = 1; o + 0x200 < d.size(); o++) {
+        if (d[o] != 'M' || d[o + 1] != 'Z') continue;
+        DWORD lf = *(DWORD*)&d[o + 0x3C];
+        if (lf < 0x40 || lf >= 0x400 || o + lf + 0x60 >= d.size() || *(DWORD*)&d[o + lf] != IMAGE_NT_SIGNATURE) continue;
+        WORD sub = *(WORD*)&d[o + lf + 24 + 68];
+        if (sub == IMAGE_SUBSYSTEM_NATIVE) drivers++; else if (sub == IMAGE_SUBSYSTEM_WINDOWS_GUI || sub == IMAGE_SUBSYSTEM_WINDOWS_CUI) userMods++;
+    }
+    static const char* ksyms[] = { "PsLoadedModuleList", "MmMapLockedPages", "MmAllocatePagesForMdl", "ExAllocatePoolWithTag", "ExAllocatePool2", "PsCreateSystemThread",
+        "KeStackAttachProcess", "ZwAllocateVirtualMemory", "PsLookupProcessByProcessId", "MmCopyVirtualMemory", "KeInsertQueueApc", "ObReferenceObjectByName",
+        "PsSetLoadImageNotifyRoutine", "PsSetCreateProcessNotifyRoutine", "IoCreateDriver", "KeBugCheckEx", "ntoskrnl.exe" };
+    int hits = 0; std::wstring names;
+    for (auto s : ksyms) {
+        size_t l = strlen(s);
+        if (std::search(d.begin(), d.end(), (const BYTE*)s, (const BYTE*)s + l) != d.end()) { hits++; if (hits <= 4) names += (names.empty() ? L"" : L", ") + Wide(s); }
+    }
+    if (drivers) {
+        sev = S_CRITICAL;
+        why = F(L"contiene %d driver kernel di Windows incorporato/i%s e %d nomi di funzioni del kernel (%s): è un mapper EFI, carica un driver prima di Windows", drivers,
+            userMods ? F(L" più %d modulo/i user-mode", userMods).c_str() : L"", hits, names.c_str());
+        return true;
+    }
+    if (hits >= 2) { sev = S_HIGH; why = F(L"fa riferimento a %d funzioni del kernel di Windows (%s): un'applicazione EFI normale non ne ha bisogno", hits, names.c_str()); return true; }
+    return false;
+}
+
 static void CheckEfiFileOnDisk(const std::wstring& full, const std::wstring& shown) {
     if (const KnownEfi* k = FindKnownEfi(AuthenticodeSha256(full)))
         Report(k->sev, L"EFI", F(L"Binario EFI noto su disco: %s", k->name), shown + L" | riconosciuto dall'hash, indipendentemente dal nome del file");
+    if (FileSig(full) == SIG_TRUSTED) return;        // i loader firmati (boot manager di Windows) citano il kernel per mestiere
+    std::vector<BYTE> d; Sev sev; std::wstring why;
+    if (ReadFileAll(full, d) && d.size() <= (64u << 20) && ClassifyEfiContent(d, sev, why))
+        Report(sev, L"EFI", F(L"Binario EFI con contenuto da cheat: %s", BaseName(full).c_str()), shown + L" | " + why);
+}
+
+// Thread di sistema il cui punto di partenza non appartiene a nessun driver caricato: è la firma di un driver
+// mappato a mano (da EFI o da un driver vulnerabile), che esiste in memoria ma non nell'elenco dei driver.
+static void CheckSystemThreads() {
+    std::vector<BYTE> mods, procs;
+    if (!QuerySystem(SysModuleInformation, mods) || !QuerySystem((SYSTEM_INFORMATION_CLASS)5, procs)) { Report(S_INFO, L"KTHREAD", L"Thread di sistema non interrogabili"); return; }
+    KMODULES* km = (KMODULES*)mods.data();
+    bool haveBases = false;
+    for (ULONG i = 0; i < km->Count; i++) if (km->Modules[i].ImageBase) haveBases = true;
+    if (!haveBases) { Report(S_INFO, L"KTHREAD", L"Controllo dei thread di sistema saltato (servono privilegi di amministratore)"); return; }
+    std::set<ULONG> owners;         // quanti driver diversi possiedono almeno un thread: conferma che gli indirizzi letti sono quelli reali
+    auto inModule = [&](u64 a) { for (ULONG i = 0; i < km->Count; i++) { u64 b = (u64)km->Modules[i].ImageBase; if (a >= b && a < b + km->Modules[i].ImageSize) { owners.insert(i); return true; } } return false; };
+    int total = 0, bad = 0;
+    for (size_t off = 0; off + 0x100 <= procs.size();) {
+        const BYTE* p = procs.data() + off;
+        ULONG next = *(ULONG*)p, threads = *(ULONG*)(p + 4);
+        if (*(u64*)(p + 0x50) == 4 && off + 0x100 + (size_t)threads * 0x50 <= procs.size()) {       // processo System
+            for (ULONG i = 0; i < threads; i++) {
+                const BYTE* th = p + 0x100 + (size_t)i * 0x50;
+                u64 start = *(u64*)(th + 0x20), tid = *(u64*)(th + 0x30), created = *(u64*)(th + 0x10);
+                if (!start) continue;
+                total++;
+                if (!inModule(start) && bad++ < 10)
+                    Report(S_CRITICAL, L"KTHREAD", F(L"Thread di sistema %llu parte da codice che non appartiene a nessun driver caricato", tid),
+                        F(L"indirizzo 0x%llX | creato %s | un driver mappato a mano (da EFI o tramite driver vulnerabile) lascia esattamente questa traccia", start, FtText(created).c_str()));
+            }
+        }
+        if (!next) break;
+        off += next;
+    }
+    Report(S_INFO, L"KTHREAD", F(L"%d thread di sistema confrontati con i driver caricati, %d fuori da ogni driver", total, bad), F(L"i thread appartengono a %zu driver diversi", owners.size()));
 }
 
 // cerca kit di avvio EFI (chiavette, cartelle dell'utente)
@@ -1978,9 +2049,10 @@ static void CheckAllProcessesInjection(DWORD gamePid) {
         bool watched = false; for (auto w : watch) if (ln == w) watched = true;
         g_ctx = F(L"[%s pid %lu] ", name.c_str(), pid);
         g_minSev = watched ? S_HIGH : S_CRITICAL;      // negli altri processi solo i segnali certi, per non annegare nel rumore
+        g_strictRwx = watched;
         CheckMemory(t);
         CheckThreads(t);
-        g_ctx.clear(); g_minSev = S_INFO;
+        g_ctx.clear(); g_minSev = S_INFO; g_strictRwx = false;
         CloseHandle(t.h);
     }
     Report(S_INFO, L"INJECTION", F(L"%d processi analizzati, %d non accessibili, %zu segnalazioni", scanned, denied, g_findings.size() - before),
@@ -2144,6 +2216,18 @@ static int RunLogicTests() {
     check(ClassifyAcpiTable(dellTbl.data(), dellTbl.size(), L"hp", sv, why) && sv == S_MEDIUM && !ClassifyAcpiTable(dellTbl.data(), dellTbl.size(), L"dell inc.", sv, why),
         L"ACPI: tabella Dell su PC HP -> sospetta; su PC Dell -> ignorata");
 
+    // contenuto di un binario EFI: driver incorporato, soli nomi del kernel, applicazione innocua
+    auto makeEfi = [](WORD embeddedSubsystem, std::initializer_list<const char*> strs) {
+        std::vector<BYTE> f(0x1000, 0); f[0] = 'M'; f[1] = 'Z'; *(DWORD*)&f[0x3C] = 0x80; *(DWORD*)&f[0x80] = IMAGE_NT_SIGNATURE; *(WORD*)&f[0x80 + 24 + 68] = 10;
+        if (embeddedSubsystem) { size_t o = 0x400; f[o] = 'M'; f[o + 1] = 'Z'; *(DWORD*)&f[o + 0x3C] = 0x80; *(DWORD*)&f[o + 0x80] = IMAGE_NT_SIGNATURE; *(WORD*)&f[o + 0x80 + 24 + 68] = embeddedSubsystem; }
+        size_t at = 0x800; for (auto s : strs) { memcpy(&f[at], s, strlen(s)); at += strlen(s) + 1; }
+        return f;
+    };
+    Sev es = S_INFO; std::wstring ew;
+    check(ClassifyEfiContent(makeEfi(IMAGE_SUBSYSTEM_NATIVE, { "PsLoadedModuleList" }), es, ew) && es == S_CRITICAL, L"EFI: applicazione con driver kernel incorporato -> mapper EFI");
+    check(ClassifyEfiContent(makeEfi(0, { "PsLoadedModuleList", "MmMapLockedPages" }), es, ew) && es == S_HIGH, L"EFI: solo nomi di funzioni del kernel -> sospetta");
+    check(!ClassifyEfiContent(makeEfi(0, { "Hello from EFI shell" }), es, ew), L"EFI: applicazione innocua -> ignorata");
+
     // voce di avvio UEFI
     auto makeOption = [&](const wchar_t* desc, size_t descBytes, bool usbDev, const wchar_t* file, size_t fileBytes) {
         std::vector<BYTE> path, opt;
@@ -2232,6 +2316,7 @@ int wmain(int argc, wchar_t** argv) {
     Section(L"Kernel: driver caricati");
     CheckDrivers();
     CheckMinifilters();
+    CheckSystemThreads();
     Section(L"Identità hardware");
     CollectHwid();
     Section(L"Boot / EFI / hypervisor");
