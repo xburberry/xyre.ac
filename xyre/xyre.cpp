@@ -24,8 +24,6 @@
 #include <winhttp.h>
 #include <ncrypt.h>
 #include <fltuser.h>
-#include <evntrace.h>
-#include <evntcons.h>
 #include <intrin.h>
 #include "acs_config.h"     // chiave pubblica del server e URL API di default (generato da server/keygen.js)
 #include <cstdio>
@@ -37,6 +35,7 @@
 #include <map>
 #include <set>
 #include <algorithm>
+#include <functional>
 
 #pragma comment(lib, "ntdll.lib")
 #pragma comment(lib, "wintrust.lib")
@@ -2502,166 +2501,421 @@ static void CheckProcessSpoofing() {
     Report(S_INFO, L"SPOOF", F(L"%d processi controllati per identità falsificata", checked));
 }
 
-// ───────────────────────────── 22. monitor in tempo reale ─────────────────────────────
-// Un anti-cheat con driver riceve dal kernel una notifica per ogni processo, thread e modulo caricato. Da user-mode
-// lo stesso flusso di eventi si ottiene da ETW (il tracciamento di Windows): non si può bloccare nulla, ma si vede
-// tutto nel momento in cui accade, anche ciò che dura un istante e che una scansione periodica non coglierebbe.
+// ═════════════════════════════ STORICO DELLA SESSIONE ═════════════════════════════
+// Lo scanner si lancia dopo la partita, a cheat già chiuso e scaricato. Tutto ciò che segue non guarda cosa c'è
+// adesso, ma cosa è successo dall'avvio del PC: Windows lo annota in molti posti che un "unload" non ripulisce.
 
-static const GUID kSystemTraceGuid = { 0x9e814aad, 0x3204, 0x11d2, { 0x9a, 0x82, 0x00, 0x60, 0x08, 0xa8, 0x69, 0x39 } };
-static const GUID kEtwProcessGuid = { 0x3d6fa8d0, 0xfe05, 0x11d0, { 0x9d, 0xda, 0x00, 0xc0, 0x4f, 0xd7, 0xba, 0x7c } };
-static const GUID kEtwThreadGuid = { 0x3d6fa8d1, 0xfe05, 0x11d0, { 0x9d, 0xda, 0x00, 0xc0, 0x4f, 0xd7, 0xba, 0x7c } };
-static const GUID kEtwImageGuid = { 0x2cb15d1d, 0x5fc1, 0x11d2, { 0xab, 0xe1, 0x00, 0xa0, 0xc9, 0x11, 0xf5, 0x18 } };
-static const wchar_t* kEtwSession = L"xyre-live-monitor";
-
-struct LiveEvent { int kind; DWORD pid, other; u64 addr; std::wstring text; };      // kind: 1 thread remoto, 2 DLL nel gioco, 3 driver, 4 processo avviato
-static struct { CRITICAL_SECTION lock; std::vector<LiveEvent> queue; DWORD gamePid; TRACEHANDLE session, consumer; HANDLE thread; bool on; int seen[5];
-                volatile LONG total, byClass[3]; ULONG consumerStatus; } g_live;
-
-static void LivePush(LiveEvent&& e) {
-    EnterCriticalSection(&g_live.lock);
-    if (g_live.queue.size() < 5000) g_live.queue.push_back(std::move(e));
-    LeaveCriticalSection(&g_live.lock);
+static bool HasExt(const std::wstring& lowerName, std::initializer_list<const wchar_t*> exts) {
+    for (auto e : exts) { size_t l = wcslen(e); if (lowerName.size() > l && lowerName.compare(lowerName.size() - l, l, e) == 0) return true; }
+    return false;
 }
-static void WINAPI LiveCallback(PEVENT_RECORD r) {
-    const GUID& g = r->EventHeader.ProviderId;
-    UCHAR op = r->EventHeader.EventDescriptor.Opcode;
-    const BYTE* d = (const BYTE*)r->UserData; USHORT n = r->UserDataLength;
-    DWORD by = r->EventHeader.ProcessId;                // il processo che ha causato l'evento
-    InterlockedIncrement(&g_live.total);
-    if (IsEqualGUID(g, kEtwProcessGuid)) InterlockedIncrement(&g_live.byClass[0]);
-    else if (IsEqualGUID(g, kEtwThreadGuid)) InterlockedIncrement(&g_live.byClass[1]);
-    else if (IsEqualGUID(g, kEtwImageGuid)) InterlockedIncrement(&g_live.byClass[2]);
-    if (IsEqualGUID(g, kEtwThreadGuid) && op == 1 && n >= 56) {
-        DWORD pid = *(DWORD*)d;
-        if (pid == g_live.gamePid && by != pid && by != 0 && by != 4 && by != 0xFFFFFFFF) LivePush({ 1, pid, by, *(u64*)(d + 48), L"" });
-    } else if (IsEqualGUID(g, kEtwImageGuid) && op == 10 && n > 58) {
-        DWORD pid = *(DWORD*)(d + 16);
-        if (pid == g_live.gamePid || pid == 0) {
-            size_t chars = (n - 56) / 2; const wchar_t* w = (const wchar_t*)(d + 56);
-            LivePush({ pid == 0 ? 3 : 2, pid, 0, *(u64*)d, std::wstring(w, wcsnlen(w, chars)) });
+static bool InUserWorkDir(const std::wstring& lowerPath) {      // dove un giocatore tiene un cheat: non le cartelle di sistema né quelle dei programmi installati
+    return Contains(lowerPath, L"\\desktop\\") || Contains(lowerPath, L"\\downloads\\") || Contains(lowerPath, L"\\documents\\") || Contains(lowerPath, L"\\temp\\") ||
+           Contains(lowerPath, L"\\users\\public\\") || (lowerPath.size() > 3 && lowerPath.find(L'\\', 3) == std::wstring::npos);
+}
+
+// ───────────────────────────── 22. journal del disco (USN): file creati, cancellati e rinominati ─────────────────────────────
+// NTFS annota ogni creazione, cancellazione e rinomina. Un file cancellato sparisce dal disco, non dal journal.
+
+static void CheckUsnHistory() {
+    std::wstring vol = L"\\\\.\\" + WinDir().substr(0, 2);
+    HANDLE hv = CreateFileW(vol.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (hv == INVALID_HANDLE_VALUE) { Report(S_INFO, L"STORICO", L"Storico dei file non leggibile (servono privilegi di amministratore)"); return; }
+    USN_JOURNAL_DATA_V0 jd{}; DWORD ret = 0;
+    if (!DeviceIoControl(hv, FSCTL_QUERY_USN_JOURNAL, nullptr, 0, &jd, sizeof(jd), &ret, nullptr)) { CloseHandle(hv); return; }
+
+    struct Rec { std::wstring name, oldName; u64 parent = 0, created = 0, deleted = 0, renamed = 0; };
+    std::map<u64, Rec> files;                    // per numero di file NTFS
+    std::map<u64, std::pair<std::wstring, u64>> dirsSeen;    // cartelle toccate nella sessione: servono a ricostruire il percorso di quelle poi cancellate
+    std::vector<std::pair<std::wstring, u64>> pfDeleted;
+    u64 boot = BootFt(), records = 0, inSession = 0;
+    READ_USN_JOURNAL_DATA_V0 rd{}; rd.StartUsn = jd.FirstUsn; rd.ReasonMask = 0xFFFFFFFF; rd.UsnJournalID = jd.UsnJournalID;
+    std::vector<BYTE> buf(1 << 20);
+    for (;;) {
+        if (!DeviceIoControl(hv, FSCTL_READ_USN_JOURNAL, &rd, sizeof(rd), buf.data(), (DWORD)buf.size(), &ret, nullptr) || ret <= sizeof(USN)) break;
+        USN next = *(USN*)buf.data();
+        for (DWORD off = sizeof(USN); off + sizeof(USN_RECORD_V2) <= ret;) {
+            auto r = (USN_RECORD_V2*)(buf.data() + off);
+            if (r->RecordLength < sizeof(USN_RECORD_V2) || off + r->RecordLength > ret) break;
+            records++;
+            if (r->MajorVersion == 2 && (u64)r->TimeStamp.QuadPart >= boot && (r->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(r->Reason & USN_REASON_RENAME_OLD_NAME))
+                dirsSeen[r->FileReferenceNumber] = { std::wstring((const wchar_t*)((BYTE*)r + r->FileNameOffset), r->FileNameLength / 2), r->ParentFileReferenceNumber };
+            if (r->MajorVersion == 2 && (u64)r->TimeStamp.QuadPart >= boot && !(r->FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                inSession++;
+                std::wstring name((const wchar_t*)((BYTE*)r + r->FileNameOffset), r->FileNameLength / 2), ln = Lower(name);
+                u64 ts = (u64)r->TimeStamp.QuadPart;
+                if (HasExt(ln, { L".pf" })) { if ((r->Reason & USN_REASON_FILE_DELETE) && (r->Reason & USN_REASON_CLOSE)) pfDeleted.push_back({ name, ts }); }
+                else if (HasExt(ln, { L".exe", L".dll", L".sys", L".efi" }) || IsTraceName(ln) || (r->Reason & (USN_REASON_RENAME_OLD_NAME | USN_REASON_RENAME_NEW_NAME))) {
+                    Rec& f = files[r->FileReferenceNumber];
+                    if (r->Reason & USN_REASON_RENAME_OLD_NAME) { if (f.oldName.empty()) f.oldName = name; }
+                    else f.name = name;
+                    f.parent = r->ParentFileReferenceNumber;
+                    if (r->Reason & USN_REASON_FILE_CREATE) f.created = ts;
+                    if (r->Reason & USN_REASON_FILE_DELETE) f.deleted = ts;
+                    if (r->Reason & USN_REASON_RENAME_NEW_NAME) f.renamed = ts;
+                }
+            }
+            off += r->RecordLength;
         }
-    } else if (IsEqualGUID(g, kEtwProcessGuid) && op == 1 && n >= 16) LivePush({ 4, *(DWORD*)(d + 8), *(DWORD*)(d + 12), 0, L"" });
-}
-static DWORD WINAPI LiveConsumer(LPVOID) { g_live.consumerStatus = ProcessTrace(&g_live.consumer, 1, nullptr, nullptr); return 0; }
-
-static bool StartLiveMonitor(DWORD gamePid) {
-    if (!g_elevated) { Report(S_INFO, L"LIVE", L"Monitor in tempo reale non avviato (servono privilegi di amministratore)"); return false; }
-    InitializeCriticalSection(&g_live.lock);
-    g_live.gamePid = gamePid;
-    size_t size = sizeof(EVENT_TRACE_PROPERTIES) + 1024;
-    std::vector<BYTE> buf(size);
-    auto fill = [&]() {
-        memset(buf.data(), 0, size);
-        auto p = (EVENT_TRACE_PROPERTIES*)buf.data();
-        // sessione di sistema privata (Windows 8+): GUID proprio, non quello del "NT Kernel Logger" che può essere già in uso
-        static const GUID own = { 0x7c1d2b4e, 0x5a13, 0x4f0b, { 0x9c, 0x2a, 0x61, 0x78, 0x79, 0x72, 0x65, 0x01 } };
-        p->Wnode.BufferSize = (ULONG)size; p->Wnode.Guid = own; p->Wnode.Flags = WNODE_FLAG_TRACED_GUID; p->Wnode.ClientContext = 1;
-        p->BufferSize = 64; p->MinimumBuffers = 16; p->MaximumBuffers = 64; p->FlushTimer = 1;
-        p->LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE;
-        p->EnableFlags = EVENT_TRACE_FLAG_PROCESS | EVENT_TRACE_FLAG_THREAD | EVENT_TRACE_FLAG_IMAGE_LOAD;
-        p->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
-        return p;
+        if (next <= rd.StartUsn || next >= jd.NextUsn) break;
+        rd.StartUsn = next;
+    }
+    // cartella di un file, anche se il file non c'è più (se è sparita pure la cartella, non si risolve)
+    std::map<u64, std::wstring> dirCache;
+    std::function<std::wstring(u64, int)> dirOfDepth = [&](u64 ref, int depth) -> std::wstring {
+        auto it = dirCache.find(ref);
+        if (it != dirCache.end()) return it->second;
+        std::wstring out = L"<cartella non più esistente>";
+        FILE_ID_DESCRIPTOR id{}; id.dwSize = sizeof(id); id.Type = FileIdType; id.FileId.QuadPart = (LONGLONG)ref;
+        HANDLE h = OpenFileById(hv, &id, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, FILE_FLAG_BACKUP_SEMANTICS);
+        if (h != INVALID_HANDLE_VALUE) {
+            wchar_t p[1024];
+            if (GetFinalPathNameByHandleW(h, p, 1024, FILE_NAME_NORMALIZED)) { out = p; if (out.compare(0, 4, L"\\\\?\\") == 0) out = out.substr(4); }
+            CloseHandle(h);
+        } else if (depth < 12 && dirsSeen.count(ref)) {
+            // la cartella è stata cancellata, ma il journal ne ricorda nome e posizione: si risale finché si trova una cartella viva
+            std::wstring parent = dirOfDepth(dirsSeen[ref].second, depth + 1);
+            if (parent[0] != L'<') out = parent + L"\\" + dirsSeen[ref].first;
+        }
+        return dirCache[ref] = out;
     };
-    ULONG st = StartTraceW(&g_live.session, kEtwSession, fill());
-    if (st == ERROR_ALREADY_EXISTS) {       // residuo di un'esecuzione interrotta: si chiude e si riapre
-        ControlTraceW(0, kEtwSession, fill(), EVENT_TRACE_CONTROL_STOP);
-        st = StartTraceW(&g_live.session, kEtwSession, fill());
-    }
-    if (st != ERROR_SUCCESS) { Report(S_INFO, L"LIVE", F(L"Monitor in tempo reale non disponibile (errore %lu)", st)); return false; }
-    EVENT_TRACE_LOGFILEW lf{};
-    lf.LoggerName = (LPWSTR)kEtwSession; lf.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD; lf.EventRecordCallback = LiveCallback;
-    g_live.consumer = OpenTraceW(&lf);
-    if (g_live.consumer == INVALID_PROCESSTRACE_HANDLE) { ControlTraceW(g_live.session, nullptr, fill(), EVENT_TRACE_CONTROL_STOP); Report(S_INFO, L"LIVE", L"Monitor in tempo reale: impossibile leggere gli eventi"); return false; }
-    g_live.thread = CreateThread(nullptr, 0, LiveConsumer, nullptr, 0, nullptr);
-    g_live.on = true;
-    Report(S_INFO, L"LIVE", L"Monitor in tempo reale attivo: thread remoti, DLL caricate nel gioco, driver e processi avviati");
-    return true;
-}
-static void StopLiveMonitor() {
-    if (!g_live.on) return;
-    std::vector<BYTE> buf(sizeof(EVENT_TRACE_PROPERTIES) + 1024);
-    auto p = (EVENT_TRACE_PROPERTIES*)buf.data(); p->Wnode.BufferSize = (ULONG)buf.size(); p->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
-    ControlTraceW(g_live.session, nullptr, p, EVENT_TRACE_CONTROL_STOP);
-    WaitForSingleObject(g_live.thread, 3000);
-    CloseTrace(g_live.consumer);
-    g_live.on = false;
-    Report(S_INFO, L"LIVE", F(L"Monitor chiuso: %d thread remoti, %d DLL caricate nel gioco, %d driver caricati, %d processi avviati", g_live.seen[1], g_live.seen[2], g_live.seen[3], g_live.seen[4]),
-        F(L"eventi ricevuti dal sistema: %ld (processi %ld, thread %ld, moduli %ld) | stato lettore %lu", g_live.total, g_live.byClass[0], g_live.byClass[1], g_live.byClass[2], g_live.consumerStatus));
-}
-// elabora gli eventi raccolti finora (chiamata dal thread principale: l'unico che scrive i rilevamenti)
-static void DrainLiveMonitor(Target& t) {
-    if (!g_live.on) return;
-    std::vector<LiveEvent> evs;
-    EnterCriticalSection(&g_live.lock); evs.swap(g_live.queue); LeaveCriticalSection(&g_live.lock);
-    if (evs.empty()) return;
-    auto procs = ProcessList();
-    std::wstring win = Lower(WinDir()) + L"\\", gameDir = Lower(t.dir) + L"\\";
-    for (auto& e : evs) {
-        g_live.seen[e.kind]++;
-        if (e.kind == 1) {
-            std::wstring path = ProcPath(e.other), name = procs.count(e.other) ? procs[e.other] : L"<processo già chiuso>";
-            SigState s = path.empty() ? SIG_ERROR : FileSig(path);
-            bool windowsOwn = s == SIG_TRUSTED && Lower(path).compare(0, win.size(), win) == 0;
-            Report(windowsOwn ? S_LOW : S_CRITICAL, L"LIVE", F(L"Thread creato nel gioco da un altro processo: %s (pid %lu, %s)", name.c_str(), e.other, SigText(s)),
-                F(L"%s | il thread parte da %s | è il momento esatto di un'iniezione", path.c_str(), DescribeAddr(t, e.addr).c_str()));
-        } else if (e.kind == 2) {
-            std::wstring path = DeviceToDos(e.text), lp = Lower(path);
-            SigState s = FileSig(path);
-            if (s == SIG_TRUSTED) continue;
-            bool inGame = lp.compare(0, gameDir.size(), gameDir) == 0;
-            Report(inGame ? S_LOW : S_HIGH, L"LIVE", F(L"DLL %s caricata nel gioco durante il monitoraggio: %s", SigText(s), BaseName(path).c_str()),
-                F(L"%s | base 0x%llX%s", path.c_str(), e.addr, inGame ? L"" : L" | fuori dalla cartella del gioco: registrata anche se viene scaricata subito dopo"));
-        } else if (e.kind == 3) {
-            std::wstring path = DeviceToDos(e.text), name = Lower(BaseName(path));
-            if (name.size() < 4 || name.compare(name.size() - 4, 4, L".sys") != 0) continue;       // nel processo di sistema passano anche DLL del kernel
-            SigState s = FileSig(path);
-            bool vuln = IsVulnDriver(name) && name != L"procexp152.sys";
-            if (vuln) Report(S_CRITICAL, L"LIVE", F(L"Driver vulnerabile caricato durante la sessione: %s", name.c_str()), path + L" | è il passo con cui un mapper ottiene accesso al kernel, visto mentre accade");
-            else if (s != SIG_TRUSTED) Report(S_HIGH, L"LIVE", F(L"Driver %s caricato durante la sessione: %s", SigText(s), name.c_str()), path);
-            else if (RiskyDir(Lower(path)) || Contains(Lower(path), L"\\users\\")) Report(S_HIGH, L"LIVE", F(L"Driver caricato da una cartella utente durante la sessione: %s", name.c_str()), path);
-            else Report(S_INFO, L"LIVE", F(L"Driver caricato durante la sessione: %s", name.c_str()), path);
-        } else if (e.kind == 4) {
-            std::wstring name = procs.count(e.pid) ? procs[e.pid] : L"", path = ProcPath(e.pid);
-            if (!name.empty() && IsTraceName(Lower(name))) Report(S_MEDIUM, L"LIVE", F(L"Tool noto avviato durante la sessione: %s (pid %lu)", name.c_str(), e.pid), path);
+    auto dirOf = [&](u64 ref) { return dirOfDepth(ref, 0); };
+    int nSys = 0, nBin = 0, nRen = 0, nTool = 0;
+    for (auto& [ref, f] : files) {
+        if (f.name.empty() && f.oldName.empty()) continue;
+        std::wstring name = f.name.empty() ? f.oldName : f.name, ln = Lower(name);
+        bool exec = HasExt(ln, { L".exe", L".dll", L".sys", L".efi" });
+        // 1) eseguibile rinominato con un'estensione innocua (cheat.exe -> foto.png)
+        // (gli aggiornamenti dei programmi rinominano i vecchi file in nomi temporanei senza estensione: quelli non contano)
+        if (f.renamed && !f.oldName.empty() && HasExt(Lower(f.oldName), { L".exe", L".dll", L".sys" }) && !exec) {
+            std::wstring rdir = dirOf(f.parent), lrdir = Lower(rdir) + L"\\";
+            bool innocuous = HasExt(ln, { L".png", L".jpg", L".jpeg", L".gif", L".bmp", L".txt", L".log", L".dat", L".bin", L".ini", L".cfg", L".mp3", L".mp4", L".pdf", L".doc", L".docx", L".ico", L".db" });
+            bool userDir = rdir[0] != L'<' && InUserWorkDir(lrdir) && !Contains(lrdir, L"\\appdata\\");
+            if ((innocuous || userDir) && nRen++ < 10) {
+                Report(S_HIGH, L"STORICO", F(L"Eseguibile rinominato per camuffarlo: %s -> %s", f.oldName.c_str(), name.c_str()), rdir + L" | " + FtText(f.renamed));
+                continue;
+            }
         }
+        if (!f.created && !f.deleted) { if (!(IsTraceName(ln) && f.renamed)) continue; }
+        std::wstring dir = dirOf(f.parent), ldir = Lower(dir) + L"\\";
+        std::wstring when = (f.created ? L"creato " + FtText(f.created) : std::wstring(L"esisteva già")) + (f.deleted ? L", cancellato " + FtText(f.deleted) : L"");
+        bool tool = IsTraceName(ln);
+        // 2) driver comparso e sparito nella stessa sessione: è il modo in cui un mapper deposita e ripulisce il suo driver
+        if (HasExt(ln, { L".sys" }) && f.deleted && nSys < 12) {
+            bool user = InUserWorkDir(ldir) || Contains(ldir, L"\\users\\") || dir[0] == L'<';
+            if (f.created || user) { nSys++; Report(user ? S_CRITICAL : S_HIGH, L"STORICO", F(L"Driver %s durante questa sessione: %s", f.created ? L"creato e cancellato" : L"cancellato", name.c_str()), dir + L" | " + when); continue; }
+        }
+        // 3) file con il nome di un tool o cheat noto, anche se ora non c'è più
+        if (tool && nTool++ < 15) { Report(f.deleted ? S_HIGH : S_MEDIUM, L"STORICO", F(L"File con nome di tool noto %s: %s", f.deleted ? L"cancellato in questa sessione" : L"comparso in questa sessione", name.c_str()), dir + L" | " + when); continue; }
+        // 4) programma o DLL creato e cancellato nella sessione, in una cartella di lavoro dell'utente (gli installer in Temp non contano)
+        if (exec && f.created && f.deleted && dir[0] != L'<' && !Contains(ldir, L"\\temp\\") && !Contains(ldir, L"\\appdata\\") && InUserWorkDir(ldir) && nBin++ < 15)
+            Report(S_MEDIUM, L"STORICO", F(L"Eseguibile creato e cancellato durante questa sessione: %s", name.c_str()), dir + L" | " + when);
+    }
+    // 5) Prefetch cancellato a mano: Windows da solo non lo fa quasi mai
+    if (!pfDeleted.empty()) {
+        std::wstring list; int tools = 0;
+        for (size_t i = 0; i < pfDeleted.size(); i++) { if (i < 8) list += (i ? L", " : L"") + pfDeleted[i].first; if (IsTraceName(Lower(pfDeleted[i].first))) tools++; }
+        Report(pfDeleted.size() >= 3 || tools ? S_HIGH : S_MEDIUM, L"STORICO", F(L"%zu file Prefetch cancellati durante questa sessione: tracce di esecuzione rimosse a mano", pfDeleted.size()),
+            list + (pfDeleted.size() > 8 ? L", ..." : L"") + L" | primo alle " + FtText(pfDeleted.front().second));
+    }
+    Report(S_INFO, L"STORICO", F(L"Journal del disco: %llu operazioni su file dall'avvio del PC (%s) analizzate", inSession, FtText(boot).c_str()), F(L"%llu record totali nel journal", records));
+    CloseHandle(hv);
+}
+
+// ───────────────────────────── 23. processi già terminati ─────────────────────────────
+// Un processo chiuso non compare più nell'elenco, ma Windows ne conserva l'oggetto finché qualcuno ne tiene un handle
+// (chi lo ha lanciato, Explorer, i servizi di sistema). Da lì si recuperano percorso, ora di avvio e ora di chiusura.
+
+static void CheckTerminatedProcesses() {
+    HANDLE me = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
+    std::vector<BYTE> buf;
+    if (!me || !QuerySystem(SysExtendedHandleInfo, buf)) { if (me) CloseHandle(me); return; }
+    HINFO* hi = (HINFO*)buf.data();
+    DWORD self = GetCurrentProcessId(); USHORT type = 0;
+    for (ULONG_PTR i = 0; i < hi->Count; i++) if (hi->Handles[i].Pid == self && hi->Handles[i].Handle == (ULONG_PTR)me) type = hi->Handles[i].TypeIndex;
+    CloseHandle(me);
+    if (!type) return;
+    auto procs = ProcessList();
+    std::map<DWORD, HANDLE> src; std::set<PVOID> seenObj; std::set<std::wstring> seen;
+    u64 boot = BootFt(); int dead = 0, shownLow = 0, denied = 0, examinedDead = 0;
+    for (ULONG_PTR i = 0; i < hi->Count; i++) {
+        HENTRY& e = hi->Handles[i];
+        DWORD holder = (DWORD)e.Pid;
+        if (e.TypeIndex != type || holder == self || holder == 0) continue;
+        if (e.Object && !seenObj.insert(e.Object).second) continue;        // stesso processo già esaminato tramite un altro handle
+        auto it = src.find(holder);
+        if (it == src.end()) { it = src.insert({ holder, OpenProcess(PROCESS_DUP_HANDLE, FALSE, holder) }).first; if (!it->second) denied++; }
+        HANDLE dup = nullptr;
+        if (!it->second || !DuplicateHandle(it->second, (HANDLE)e.Handle, GetCurrentProcess(), &dup, PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0)) continue;
+        DWORD code = STILL_ACTIVE; FILETIME c{}, x{}, k, u;
+        if (GetExitCodeProcess(dup, &code) && code != STILL_ACTIVE && GetProcessTimes(dup, &c, &x, &k, &u)) {
+            u64 ct = ((u64)c.dwHighDateTime << 32) | c.dwLowDateTime, xt = ((u64)x.dwHighDateTime << 32) | x.dwLowDateTime;
+            wchar_t p[1024] = L""; DWORD n = 1024;
+            std::wstring path;
+            // per un processo già terminato il percorso in formato normale spesso non è più disponibile: resta quello nativo del kernel
+            if (QueryFullProcessImageNameW(dup, 0, p, &n)) path = p;
+            else { n = 1024; if (QueryFullProcessImageNameW(dup, PROCESS_NAME_NATIVE, p, &n) || K32GetProcessImageFileNameW(dup, p, 1024)) path = DeviceToDos(p); }
+            examinedDead++;
+            if (xt >= boot && !path.empty()) {
+                std::wstring lp = Lower(path), name = BaseName(path);
+                if (seen.insert(F(L"%s|%llu", lp.c_str(), ct)).second) {
+                    dead++;
+                    bool gone = GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES, tool = IsTraceName(Lower(name));
+                    SigState s = gone ? SIG_ERROR : FileSig(path);
+                    std::wstring det = F(L"%s | avviato %s, chiuso %s | l'oggetto è ancora tenuto da %s", path.c_str(), FtText(ct).c_str(), FtText(xt).c_str(), procs.count(holder) ? procs[holder].c_str() : L"un processo di sistema");
+                    if (gone) Report(tool ? S_CRITICAL : S_HIGH, L"STORICO", F(L"Programma eseguito, chiuso e poi cancellato dal disco: %s", name.c_str()), det);
+                    else if (tool) Report(S_HIGH, L"STORICO", F(L"Tool noto eseguito e chiuso in questa sessione: %s", name.c_str()), det);
+                    else if (s != SIG_TRUSTED && InUserWorkDir(lp) && !Contains(lp, L"\\appdata\\")) Report(S_MEDIUM, L"STORICO", F(L"Programma %s eseguito e chiuso in questa sessione: %s", SigText(s), name.c_str()), det);
+                    else if (s != SIG_TRUSTED && shownLow++ < 10) Report(S_LOW, L"STORICO", F(L"Programma %s eseguito e chiuso in questa sessione: %s", SigText(s), name.c_str()), det);
+                }
+            }
+        }
+        CloseHandle(dup);
+    }
+    for (auto& [pid, h] : src) if (h) CloseHandle(h);
+    Report(S_INFO, L"STORICO", F(L"%d processi già terminati ancora rintracciabili (%d handle su processi chiusi esaminati)", dead, examinedDead), denied && !g_elevated ? L"come amministratore se ne recuperano molti di più" : L"");
+}
+
+// ───────────────────────────── 24. stringhe rimaste nella memoria dei processi di sistema ─────────────────────────────
+// Explorer e alcuni servizi di Windows (assistente di compatibilità, diagnostica, cache DNS) tengono in memoria i
+// percorsi dei programmi che hanno visto avviare e i nomi di rete risolti, e li tengono a lungo dopo la chiusura.
+
+static DWORD ServicePid(const wchar_t* svc) {
+    DWORD pid = 0; SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return 0;
+    if (SC_HANDLE s = OpenServiceW(scm, svc, SERVICE_QUERY_STATUS)) {
+        SERVICE_STATUS_PROCESS sp{}; DWORD need = 0;
+        if (QueryServiceStatusEx(s, SC_STATUS_PROCESS_INFO, (BYTE*)&sp, sizeof(sp), &need) && sp.dwCurrentState == SERVICE_RUNNING) pid = sp.dwProcessId;
+        CloseServiceHandle(s);
+    }
+    CloseServiceHandle(scm);
+    return pid;
+}
+// estrae da un blocco di memoria i percorsi UTF-16 che finiscono con una delle estensioni cercate
+static void ExtractPaths(const BYTE* b, size_t n, std::set<std::wstring>& out) {
+    static const wchar_t* exts[] = { L".exe", L".sys" };
+    for (size_t i = 0; i + 8 <= n; i++) {
+        if (b[i] != '.' || b[i + 1] != 0) continue;
+        const wchar_t* w = (const wchar_t*)(b + i);
+        bool hit = false;
+        for (auto e : exts) if (_wcsnicmp(w, e, 4) == 0) hit = true;
+        if (!hit) continue;
+        size_t start = i;                                    // si torna indietro finché ci sono caratteri validi per un percorso
+        while (start >= 2 && i - start < 520) {
+            wchar_t c = *(const wchar_t*)(b + start - 2);
+            if (c < 0x20 || c > 0x7E || wcschr(L"<>\"|?*", c)) break;
+            start -= 2;
+        }
+        std::wstring s((const wchar_t*)(b + start), (i - start) / 2 + 4);
+        // se dopo l'estensione il nome continua (prova.exe.config, PROVA.EXE-1A2B3C4D.pf) non è il percorso di un programma
+        wchar_t after = i + 10 <= n ? *(const wchar_t*)(b + i + 8) : 0;
+        if (iswalnum(after) || after == L'.' || after == L'_') continue;
+        size_t colon = s.rfind(L":\\");                      // si tiene solo la parte che inizia dalla lettera di unità
+        if (colon == std::wstring::npos || colon == 0 || !iswalpha(s[colon - 1])) continue;
+        s = s.substr(colon - 1);
+        if (after == L'-') {                                 // nome di un file Prefetch: prova che il programma è stato eseguito, ma il percorso non è il suo
+            size_t slash = s.find_last_of(L'\\');
+            s = L"<prefetch>\\" + s.substr(slash == std::wstring::npos ? 0 : slash + 1);
+        }
+        if (s.size() >= 12 && out.size() < 60000) out.insert(Lower(s));
+    }
+}
+static bool MemoryHasText(const BYTE* b, size_t n, const std::wstring& text) {
+    std::string a = Utf8(text);
+    const BYTE* w = (const BYTE*)text.data(); size_t wl = text.size() * 2;
+    return std::search(b, b + n, (const BYTE*)a.data(), (const BYTE*)a.data() + a.size()) != b + n || std::search(b, b + n, w, w + wl) != b + n;
+}
+static void ScanProcessMemoryStrings(DWORD pid, const wchar_t* label, bool wantPaths) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (!h) return;
+    std::set<std::wstring> paths; std::set<const wchar_t*> domains;
+    std::vector<BYTE> buf(1 << 20);
+    u64 addr = 0, budget = 1500ull << 20, scanned = 0;      // al massimo 1,5 GB per processo
+    MEMORY_BASIC_INFORMATION mbi;
+    while (budget && VirtualQueryEx(h, (LPCVOID)addr, &mbi, sizeof(mbi)) == sizeof(mbi)) {
+        u64 base = (u64)mbi.BaseAddress, size = mbi.RegionSize;
+        if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && (mbi.Protect & (PAGE_READWRITE | PAGE_READONLY)) && !(mbi.Protect & PAGE_GUARD)) {
+            for (u64 o = 0; o < size && budget; o += buf.size() - 1024) {      // i blocchi si sovrappongono di 1 KB: una stringa a cavallo non si perde
+                SIZE_T n = (SIZE_T)std::min<u64>(buf.size(), size - o), got = 0;
+                if (!ReadProcessMemory(h, (LPCVOID)(base + o), buf.data(), n, &got) || !got) { if (n < buf.size()) break; continue; }
+                budget -= std::min<u64>(budget, got); scanned += got;
+                if (wantPaths) ExtractPaths(buf.data(), got, paths);
+                else for (auto& d : kBadDomains) if (!domains.count(d.domain) && MemoryHasText(buf.data(), got, d.domain)) domains.insert(d.domain);
+                if (n < buf.size()) break;
+            }
+        }
+        if (base + size <= addr) break;
+        addr = base + size;
+    }
+    CloseHandle(h);
+    for (auto d : domains)
+        Report(S_HIGH, L"MEMORIA-SIS", F(L"Dominio di cheat ancora presente nella memoria di %s: %s", label, d), L"resta anche dopo aver svuotato la cache DNS: il PC si è collegato a quel server in questa sessione");
+    int tools = 0, gone = 0;
+    for (auto& p : paths) {
+        std::wstring name = BaseName(p);
+        bool tool = IsTraceName(name);
+        if (p[0] == L'<') {      // traccia di esecuzione (Prefetch) vista in memoria
+            if (tool && tools++ < 12) Report(S_HIGH, L"MEMORIA-SIS", F(L"Esecuzione di un tool noto registrata nella memoria di %s: %s", label, name.c_str()), L"il servizio ricorda di averlo visto partire in questa sessione, anche se file e Prefetch sono stati cancellati");
+            continue;
+        }
+        bool missing = GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND;
+        if (tool && tools++ < 12)
+            Report(missing ? S_HIGH : S_MEDIUM, L"MEMORIA-SIS", F(L"Tool noto citato nella memoria di %s: %s", label, name.c_str()), p + (missing ? L" | il file non esiste più" : L""));
+        else if (!tool && missing && InUserWorkDir(p) && !Contains(p, L"\\appdata\\") && (!Contains(p, L"\\temp\\") || HasExt(p, { L".sys" })) && gone++ < 12)
+            Report(HasExt(p, { L".sys" }) ? S_HIGH : S_MEDIUM, L"MEMORIA-SIS", F(L"Programma non più esistente citato nella memoria di %s: %s", label, name.c_str()), p + L" | eseguito o aperto in questa sessione e poi cancellato");
+    }
+    if (wantPaths) Report(S_INFO, L"MEMORIA-SIS", F(L"%s: %llu MB di memoria letti, %zu percorsi di programmi trovati", label, scanned >> 20, paths.size()));
+}
+static void CheckMemoryStrings() {
+    for (auto& [pid, name] : ProcessList()) if (_wcsicmp(name.c_str(), L"explorer.exe") == 0) ScanProcessMemoryStrings(pid, L"Explorer", true);
+    struct { const wchar_t* svc; const wchar_t* label; bool paths; } svcs[] = {
+        { L"PcaSvc", L"Assistente compatibilità programmi", true }, { L"DPS", L"Servizio criteri di diagnostica", true }, { L"Dnscache", L"Client DNS", false } };
+    std::set<DWORD> done; int unavailable = 0;
+    for (auto& s : svcs) {
+        DWORD pid = ServicePid(s.svc);
+        if (!pid) { unavailable++; continue; }
+        if (s.paths && !done.insert(pid).second) continue;
+        ScanProcessMemoryStrings(pid, s.label, s.paths);
+    }
+    if (!g_elevated) Report(S_INFO, L"MEMORIA-SIS", L"Memoria dei servizi di sistema non leggibile senza privilegi di amministratore: letto solo Explorer");
+}
+
+// ───────────────────────────── 25. altre tracce lasciate dall'utente ─────────────────────────────
+
+static std::wstring ReadTextFile(const std::wstring& path) {
+    std::vector<BYTE> d;
+    if (!ReadFileAll(path, d)) return L"";
+    if (d.size() >= 2 && d[0] == 0xFF && d[1] == 0xFE) return std::wstring((const wchar_t*)(d.data() + 2), (d.size() - 2) / 2);
+    if (d.size() >= 4 && d[1] == 0 && d[3] == 0) return std::wstring((const wchar_t*)d.data(), d.size() / 2);
+    int n = MultiByteToWideChar(CP_UTF8, 0, (const char*)d.data(), (int)d.size(), nullptr, 0);
+    std::wstring w(n, 0);
+    MultiByteToWideChar(CP_UTF8, 0, (const char*)d.data(), (int)d.size(), &w[0], n);
+    return w;
+}
+// comandi che servono a preparare un cheat o a cancellarne le tracce
+static const wchar_t* SuspiciousCommand(const std::wstring& lineLower) {
+    static const struct { const wchar_t* a; const wchar_t* b; const wchar_t* why; } pats[] = {
+        { L"add-mppreference", L"exclusion", L"aggiunge un'esclusione a Windows Defender" }, { L"set-mppreference", L"disable", L"disattiva una protezione di Windows Defender" },
+        { L"bcdedit", L"testsigning", L"attiva il test signing (driver non firmati)" }, { L"bcdedit", L"nointegritychecks", L"disattiva il controllo delle firme dei driver" },
+        { L"bcdedit", L"hypervisorlaunchtype", L"cambia l'avvio dell'hypervisor (toglie le protezioni basate su virtualizzazione)" },
+        { L"fsutil", L"deletejournal", L"cancella il journal del disco" }, { L"wevtutil", L" cl ", L"cancella un registro eventi" }, { L"clear-eventlog", L"", L"cancella un registro eventi" },
+        { L"sc", L"type= kernel", L"registra un driver kernel" }, { L"sc", L"type=kernel", L"registra un driver kernel" }, { L"new-service", L".sys", L"registra un driver kernel" },
+        { L"\\prefetch", L"", L"tocca la cartella Prefetch" }, { L"vssadmin", L"delete", L"cancella le copie shadow" }, { L"reg", L"\\bam\\", L"modifica la cronologia delle esecuzioni (BAM)" },
+        { L"cipher", L"/w", L"sovrascrive lo spazio libero del disco" }, { L"sdelete", L"", L"cancellazione sicura dei file" }, { L"mountvol", L"/s", L"monta la partizione EFI" },
+        { L"bcdedit", L"/set {bootmgr} path", L"cambia il loader di avvio" }, { L"stop-service", L"sysmain", L"ferma il servizio Prefetch" }, { L"sc", L"stop sysmain", L"ferma il servizio Prefetch" },
+    };
+    for (auto& p : pats) if (Contains(lineLower, p.a) && (!*p.b || Contains(lineLower, p.b))) return p.why;
+    return IsTraceName(lineLower) ? L"cita un tool o cheat noto" : nullptr;
+}
+static void CheckUserTraces() {
+    u64 boot = BootFt();
+    wchar_t appdata[MAX_PATH] = L"";
+    // 1) cronologia dei comandi di PowerShell: resta su file anche dopo aver chiuso la finestra
+    if (GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH)) {
+        std::wstring hist = std::wstring(appdata) + L"\\Microsoft\\Windows\\PowerShell\\PSReadLine\\ConsoleHost_history.txt";
+        std::wstring text = ReadTextFile(hist);
+        WIN32_FILE_ATTRIBUTE_DATA fa{}; GetFileAttributesExW(hist.c_str(), GetFileExInfoStandard, &fa);
+        u64 mt = ((u64)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime;
+        std::vector<std::wstring> lines; size_t p = 0;
+        while (p < text.size()) { size_t e = text.find(L'\n', p); if (e == std::wstring::npos) e = text.size(); std::wstring l = text.substr(p, e - p); while (!l.empty() && (l.back() == L'\r' || l.back() == L' ')) l.pop_back(); if (!l.empty()) lines.push_back(l); p = e + 1; }
+        int shown = 0; size_t from = lines.size() > 4000 ? lines.size() - 4000 : 0;
+        for (size_t i = lines.size(); i-- > from && shown < 12;)
+            if (const wchar_t* why = SuspiciousCommand(Lower(lines[i]))) { shown++; Report(S_HIGH, L"TRACCE", F(L"Comando PowerShell in cronologia: %s", why), lines[i].substr(0, 220) + L" | cronologia modificata l'ultima volta " + FtText(mt)); }
+        if (!text.empty()) Report(S_INFO, L"TRACCE", F(L"Cronologia PowerShell: %zu comandi letti", lines.size()));
+        else if (mt && mt >= boot) Report(S_MEDIUM, L"TRACCE", L"Cronologia PowerShell svuotata durante questa sessione", FtText(mt));
+    }
+    // 2) cestino: per ogni file cancellato Windows scrive un file $I con il percorso originale e l'ora
+    std::wstring bin = WinDir().substr(0, 3) + L"$Recycle.Bin\\";
+    WIN32_FIND_DATAW sd; HANDLE hs = FindFirstFileW((bin + L"*").c_str(), &sd); int binShown = 0;
+    if (hs != INVALID_HANDLE_VALUE) {
+        do {
+            if (sd.cFileName[0] != L'S') continue;
+            WIN32_FIND_DATAW fd; HANDLE hf = FindFirstFileW((bin + sd.cFileName + L"\\$I*").c_str(), &fd);
+            if (hf == INVALID_HANDLE_VALUE) continue;
+            do {
+                std::vector<BYTE> d;
+                if (!ReadFileAll(bin + sd.cFileName + L"\\" + fd.cFileName, d) || d.size() < 28) continue;
+                u64 ver = *(u64*)d.data(), when = *(u64*)(d.data() + 16);
+                size_t po = ver >= 2 ? 28 : 24;
+                if (d.size() <= po + 2) continue;
+                std::wstring orig((const wchar_t*)(d.data() + po), (d.size() - po) / 2); orig = orig.c_str();
+                std::wstring lo = Lower(orig); bool tool = IsTraceName(Lower(BaseName(orig)));
+                if (!(HasExt(lo, { L".exe", L".dll", L".sys", L".efi", L".zip", L".rar", L".7z" }) || tool)) continue;
+                if (when >= boot && binShown++ < 12) Report(tool || HasExt(lo, { L".sys", L".efi" }) ? S_HIGH : S_MEDIUM, L"TRACCE", F(L"Cestinato durante questa sessione: %s", BaseName(orig).c_str()), orig + L" | " + FtText(when));
+                else if (tool && binShown++ < 12) Report(S_LOW, L"TRACCE", F(L"Tool noto nel cestino: %s", BaseName(orig).c_str()), orig + L" | cestinato " + FtText(when));
+            } while (FindNextFileW(hf, &fd));
+            FindClose(hf);
+        } while (FindNextFileW(hs, &sd));
+        FindClose(hs);
+    }
+    // 3) UserAssist: i programmi avviati da Esplora risorse, con l'ora dell'ultimo avvio (nomi cifrati in ROT13)
+    HKEY ua; int uaShown = 0, uaSession = 0;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\UserAssist", 0, KEY_READ, &ua) == ERROR_SUCCESS) {
+        wchar_t guid[128];
+        for (DWORD i = 0;; i++) {
+            DWORD gn = 128; HKEY cnt;
+            if (RegEnumKeyExW(ua, i, guid, &gn, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+            if (RegOpenKeyExW(ua, (std::wstring(guid) + L"\\Count").c_str(), 0, KEY_READ, &cnt) != ERROR_SUCCESS) continue;
+            for (DWORD j = 0;; j++) {
+                wchar_t nm[1024]; BYTE data[128]; DWORD nn = 1024, dn = sizeof(data), type = 0;
+                LONG r = RegEnumValueW(cnt, j, nm, &nn, nullptr, &type, data, &dn);
+                if (r == ERROR_NO_MORE_ITEMS) break;
+                if (r != ERROR_SUCCESS || dn < 68) continue;
+                u64 last = *(u64*)(data + 60);
+                if (last < boot) continue;
+                std::wstring name = nm;
+                for (auto& c : name) { if ((c >= L'a' && c <= L'z')) c = (wchar_t)((c - L'a' + 13) % 26 + L'a'); else if (c >= L'A' && c <= L'Z') c = (wchar_t)((c - L'A' + 13) % 26 + L'A'); }
+                std::wstring ln = Lower(name);
+                if (!HasExt(ln, { L".exe" })) continue;
+                uaSession++;
+                bool tool = IsTraceName(Lower(BaseName(name)));
+                bool missing = name.size() > 3 && name[1] == L':' && GetFileAttributesW(name.c_str()) == INVALID_FILE_ATTRIBUTES;
+                if ((tool || missing) && uaShown++ < 12)
+                    Report(tool && missing ? S_HIGH : S_MEDIUM, L"TRACCE", F(L"Avviato da Esplora risorse in questa sessione%s: %s", missing ? L" e poi cancellato" : L"", BaseName(name).c_str()), name + L" | ultimo avvio " + FtText(last));
+            }
+            RegCloseKey(cnt);
+        }
+        RegCloseKey(ua);
+        Report(S_INFO, L"TRACCE", F(L"UserAssist: %d programmi avviati da Esplora risorse in questa sessione", uaSession));
+    }
+    // 4) Windows 11: elenco dei programmi avviati tenuto dall'assistente di compatibilità
+    std::wstring pca = ReadTextFile(WinDir() + L"\\appcompat\\pca\\PcaAppLaunchDic.txt"); int pcaShown = 0;
+    for (size_t p = 0; p < pca.size();) {
+        size_t e = pca.find(L'\n', p); if (e == std::wstring::npos) e = pca.size();
+        std::wstring line = pca.substr(p, e - p); p = e + 1;
+        size_t bar = line.find(L'|'); if (bar == std::wstring::npos) continue;
+        std::wstring path = line.substr(0, bar), when = line.substr(bar + 1); while (!when.empty() && when.back() < 0x20) when.pop_back();
+        bool tool = IsTraceName(Lower(BaseName(path))), missing = GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES;
+        if ((tool || (missing && InUserWorkDir(Lower(path)))) && pcaShown++ < 12)
+            Report(tool ? S_HIGH : S_MEDIUM, L"TRACCE", F(L"Programma registrato dall'assistente di compatibilità%s: %s", missing ? L" e non più esistente" : L"", BaseName(path).c_str()), path + L" | avviato " + when + L" UTC");
     }
 }
 
-// sorveglianza del registro: un nuovo servizio di tipo driver creato mentre il gioco è aperto
-static struct { HKEY key; HANDLE ev; std::set<std::wstring> known; } g_svcWatch;
-static std::map<std::wstring, std::wstring> DriverServices() {
-    std::map<std::wstring, std::wstring> out; HKEY root;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services", 0, KEY_READ, &root) != ERROR_SUCCESS) return out;
-    wchar_t sub[256];
-    for (DWORD i = 0;; i++) {
-        DWORD n = 256;
-        if (RegEnumKeyExW(root, i, sub, &n, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
-        DWORD type = 0, cb = sizeof(type);
-        if (RegGetValueW(root, sub, L"Type", RRF_RT_REG_DWORD, nullptr, &type, &cb) != ERROR_SUCCESS || (type != 1 && type != 2)) continue;
-        wchar_t img[1024] = L""; cb = sizeof(img);
-        RegGetValueW(root, sub, L"ImagePath", RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, nullptr, img, &cb);
-        out[Lower(sub)] = img;
-    }
-    RegCloseKey(root);
-    return out;
-}
-static void ArmServiceWatch() { RegNotifyChangeKeyValue(g_svcWatch.key, TRUE, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET, g_svcWatch.ev, TRUE); }
-static void StartServiceWatch() {
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services", 0, KEY_NOTIFY | KEY_READ, &g_svcWatch.key) != ERROR_SUCCESS) return;
-    g_svcWatch.ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    for (auto& [name, img] : DriverServices()) g_svcWatch.known.insert(name);
-    ArmServiceWatch();
-}
-static void PollServiceWatch() {
-    if (!g_svcWatch.ev || WaitForSingleObject(g_svcWatch.ev, 0) != WAIT_OBJECT_0) return;
-    for (auto& [name, img] : DriverServices()) {
-        if (!g_svcWatch.known.insert(name).second) continue;
-        std::wstring li = Lower(img), bn = Lower(BaseName(NormalizeDriverPath(img)));
-        bool vuln = IsVulnDriver(bn) && bn != L"procexp152.sys", risky = RiskyDir(li) || Contains(li, L"\\users\\");
-        Report(vuln || risky ? S_CRITICAL : S_HIGH, L"LIVE", F(L"Nuovo servizio driver registrato durante la sessione: '%s'", name.c_str()),
-            img + (vuln ? L" | DRIVER VULNERABILE" : L"") + (risky ? L" | da cartella utente" : L"") + L" | qualcuno sta installando un driver mentre il gioco è aperto");
-    }
-    ArmServiceWatch();
+static void CheckDefenderAndUsbHistory() {
+    std::wstring since = F(L"TimeCreated[timediff(@SystemTime) <= %llu]", GetTickCount64() + 60000);
+    const wchar_t* week = L"TimeCreated[timediff(@SystemTime) <= 604800000]";
+    const wchar_t* def = L"Microsoft-Windows-Windows Defender/Operational";
+    int n = 0; std::set<std::wstring> threats;
+    QueryEvents(def, F(L"*[System[(EventID=1116 or EventID=1117) and %s]]", week), 40, [&](const std::wstring& x) {
+        std::wstring threat = XmlData(x, L"Threat Name"), path = XmlData(x, L"Path"), lt = Lower(threat);
+        if (!threats.insert(lt + L"|" + Lower(path)).second) return;        // rilevamento e azione sono due eventi per la stessa minaccia
+        bool cheat = Contains(lt, L"hacktool") || Contains(lt, L"cheat") || Contains(lt, L"gamehack") || Contains(lt, L"injector") || Contains(lt, L"vulnerabledriver");
+        if (n++ < 10) Report(cheat ? S_HIGH : S_MEDIUM, L"TRACCE", F(L"Windows Defender ha rilevato: %s", threat.c_str()), XmlTime(x) + L" | " + path.substr(0, 260));
+    });
+    n = 0;
+    QueryEvents(def, F(L"*[System[(EventID=5001) and %s]]", since.c_str()), 5, [&](const std::wstring& x) {
+        if (n++ < 3) Report(S_HIGH, L"TRACCE", L"Protezione in tempo reale di Defender disattivata durante questa sessione", XmlTime(x)); });
+    n = 0;
+    QueryEvents(def, F(L"*[System[(EventID=5007) and %s]]", since.c_str()), 60, [&](const std::wstring& x) {
+        std::wstring nv = XmlData(x, L"New Value");
+        if (Contains(Lower(nv), L"exclusions") && n++ < 8) Report(S_HIGH, L"TRACCE", L"Esclusione di Defender aggiunta durante questa sessione", XmlTime(x) + L" | " + nv.substr(0, 260)); });
+    // chiavette e dischi USB collegati dall'avvio: un cheat può stare su una chiavetta poi staccata
+    std::set<std::wstring> usb;
+    QueryEvents(L"Microsoft-Windows-Partition/Diagnostic", F(L"*[System[(EventID=1006) and %s]]", since.c_str()), 200, [&](const std::wstring& x) {
+        if (XmlData(x, L"BusType") != L"7") return;                       // 7 = USB
+        std::wstring id = XmlData(x, L"Manufacturer") + L" " + XmlData(x, L"Model") + L" (seriale " + XmlData(x, L"SerialNumber") + L")";
+        if (usb.insert(id).second && usb.size() <= 6) Report(S_LOW, L"TRACCE", L"Unità USB collegata durante questa sessione", id + L" | " + XmlTime(x));
+    });
 }
 
 // ───────────────────────────── main ─────────────────────────────
@@ -2677,9 +2931,7 @@ static DWORD FindTarget(const std::wstring& arg) {
 }
 
 static bool OpenTarget(Target& t) {
-    // SYNCHRONIZE serve per sapere quando il processo termina (modalità --watch)
-    t.h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | SYNCHRONIZE, FALSE, t.pid);
-    if (!t.h) t.h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, t.pid);
+    t.h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, t.pid);
     if (!t.h) return false;
     BOOL wow = FALSE; IsWow64Process(t.h, &wow); t.is32 = wow != 0;
     t.path = ProcPath(t.pid); t.dir = DirName(t.path);
@@ -2883,19 +3135,15 @@ static int RunLogicTests() {
     return fails ? 1 : 0;
 }
 
-static volatile bool g_stop = false;
-static BOOL WINAPI CtrlHandler(DWORD) { g_stop = true; return TRUE; }
-
 int wmain(int argc, wchar_t** argv) {
     SetConsoleOutputCP(CP_UTF8);
     g_con = GetStdHandle(STD_OUTPUT_HANDLE);
-    std::wstring targetArg, jsonFile, api = Wide(ACS_DEFAULT_API), player; int watch = 0; bool help = false;
+    std::wstring targetArg, jsonFile, api = Wide(ACS_DEFAULT_API), player; bool help = false;
     for (int i = 1; i < argc; i++) {
         std::wstring a = argv[i];
         if (a == L"--json" && i + 1 < argc) jsonFile = argv[++i];
         else if (a == L"--api" && i + 1 < argc) api = argv[++i];
         else if (a == L"--player" && i + 1 < argc) player = argv[++i];
-        else if (a == L"--watch" && i + 1 < argc) watch = _wtoi(argv[++i]);
         else if (a == L"-h" || a == L"--help" || a == L"/?") help = true;
         else if (a == L"--selftest") return RunLogicTests();
         else if (a == L"--efi-scan" && i + 1 < argc) {      // controlla solo una cartella (es. una chiavetta) alla ricerca di binari EFI
@@ -2911,14 +3159,15 @@ int wmain(int argc, wchar_t** argv) {
     Out(L"xyre.ac 1.0 - scanner anti-cheat (user-mode)\n");
     SetConsoleTextAttribute(g_con, 7);
     if (help) {
-        Out(L"\nUso:  xyre.exe [processo.exe | PID] [--json report.json] [--watch secondi]\n\n"
-            L"  senza processo    controlla solo il sistema (kernel, driver, boot, EFI, tool)\n"
-            L"  processo.exe/PID  aggiunge la scansione del processo di gioco\n"
+        Out(L"\nUso:  xyre.exe [processo.exe | PID] [--json report.json]\n\n"
+            L"Si lancia DOPO la partita, quando il giocatore viene chiamato a controllo: cerca le tracce\n"
+            L"che restano sul PC anche se il cheat è già stato chiuso e scaricato.\n\n"
+            L"  senza processo    controlla il sistema e lo storico della sessione\n"
+            L"  processo.exe/PID  in più analizza il processo di gioco, se è ancora aperto\n"
             L"  --json file       salva il report in JSON\n"
             L"  --api URL         invia il report cifrato al tuo server (es. https://ac.tuodominio.it)\n"
             L"  --player ID       identificativo del giocatore incluso nel report (es. licenza/Discord ID)\n"
-            L"  --efi-scan DIR    controlla solo una cartella o una chiavetta alla ricerca di binari EFI sospetti\n"
-            L"  --watch N         riscansiona il processo ogni N secondi finché è vivo (Ctrl+C per uscire)\n\n"
+            L"  --efi-scan DIR    controlla solo una cartella o una chiavetta alla ricerca di binari EFI sospetti\n\n"
             L"Codice di uscita: 0 = pulito, 1 = sospetto, 2 = rilevamento grave\n"
             L"Va eseguito come amministratore per avere tutti i controlli.\n");
         return 0;
@@ -2959,38 +3208,25 @@ int wmain(int argc, wchar_t** argv) {
     CheckEventLogs();
     CheckBam();
     CheckSystemPolicies();
+    Section(L"Storico della sessione: file creati, cancellati e rinominati");
+    CheckUsnHistory();
+    Section(L"Storico della sessione: programmi già chiusi");
+    CheckTerminatedProcesses();
+    Section(L"Storico della sessione: memoria dei processi di sistema");
+    CheckMemoryStrings();
+    Section(L"Storico della sessione: altre tracce");
+    CheckUserTraces();
+    CheckDefenderAndUsbHistory();
 
     Target t; bool haveTarget = false;
     if (!targetArg.empty()) {
         t.pid = FindTarget(targetArg);
-        if (!t.pid && watch > 0) {
-            Out(L"\nIn attesa del processo " + targetArg + L"...\n");
-            SetConsoleCtrlHandler(CtrlHandler, TRUE);
-            while (!g_stop && !(t.pid = FindTarget(targetArg))) Sleep(500);
-            Sleep(2000);
-        }
-        if (!t.pid) Report(S_INFO, L"TARGET", L"Processo non trovato: " + targetArg);
+        if (!t.pid) Report(S_INFO, L"TARGET", L"Processo non in esecuzione: " + targetArg, L"Normale se il gioco è già stato chiuso: contano le tracce della sessione, più sotto");
         else if (!OpenTarget(t)) Report(S_MEDIUM, L"TARGET", F(L"Impossibile aprire il processo %lu (errore %lu)", t.pid, GetLastError()), L"Esegui come amministratore; se il processo è protetto da un altro anti-cheat non è leggibile da user-mode");
         else {
             haveTarget = true;
             Out(F(L"\nTarget: %s (pid %lu, %s)\n", t.path.c_str(), t.pid, t.is32 ? L"32 bit" : L"64 bit"));
-            if (watch > 0) {        // il monitor parte prima della scansione: così vede anche ciò che accade mentre la scansione è in corso
-                Section(L"Monitor in tempo reale");
-                StartLiveMonitor(t.pid);
-                StartServiceWatch();
-            }
             ScanTarget(t, false);
-            if (watch > 0) {
-                SetConsoleCtrlHandler(CtrlHandler, TRUE);
-                Out(F(L"\nMonitoraggio continuo ogni %d s (Ctrl+C per terminare); verranno mostrati solo i nuovi rilevamenti.\n", watch));
-                int tick = 0;
-                while (!g_stop && WaitForSingleObject(t.h, 1000) == WAIT_TIMEOUT) {
-                    DrainLiveMonitor(t); PollServiceWatch();        // gli eventi in diretta si elaborano ogni secondo
-                    if (++tick % watch == 0) ScanTarget(t, true);
-                }
-                DrainLiveMonitor(t); PollServiceWatch();
-                StopLiveMonitor();
-            }
         }
     } else {
         Section(L"Tool noti");

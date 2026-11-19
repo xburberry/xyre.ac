@@ -21,13 +21,16 @@ Produce `xyre.exe`, `selftest.exe` e `acs_test_loader.dll` (questi ultimi due se
 
 ## Usare
 
+Si lancia **dopo** la partita, quando il giocatore viene chiamato a controllo: cerca le tracce che restano sul PC
+anche se il cheat è già stato chiuso e scaricato. Non è un anti-cheat che gira durante il gioco.
+
 Da eseguire come amministratore:
 
 ```bat
-xyre.exe gioco.exe --player ID_GIOCATORE
+xyre.exe --player ID_GIOCATORE
 ```
 
-- `--watch N` riscansiona ogni N secondi finché il gioco è aperto
+- `gioco.exe` (facoltativo) analizza anche il processo di gioco, se è ancora aperto
 - `--json file` salva il report in locale
 - `--api URL` invia a un server diverso da quello di default
 - `--selftest` esegue i test di logica
