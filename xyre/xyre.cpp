@@ -493,6 +493,7 @@ static void CheckThreads(Target& t) {
     HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (s == INVALID_HANDLE_VALUE) return;
     THREADENTRY32 te{ sizeof(te) };
+    std::map<const Module*, int> foreignThreads;       // thread avviati da moduli non firmati esterni al processo, raggruppati per modulo
     if (Thread32First(s, &te)) do {
         if (te.th32OwnerProcessID != t.pid) continue;
         HANDLE th = OpenThread(THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
@@ -507,13 +508,17 @@ static void CheckThreads(Target& t) {
             } else {
                 const Module* m = t.FindModule(start);
                 SigState sg = FileSig(m->path);
-                if (sg != SIG_TRUSTED && Lower(m->path).compare(0, t.dir.size(), Lower(t.dir)) != 0)
-                    Report(S_HIGH, L"THREAD", F(L"Thread %lu avviato da modulo %s esterno al gioco", te.th32ThreadID, SigText(sg)), DescribeAddr(t, start));
+                if (sg != SIG_TRUSTED && Lower(m->path).compare(0, t.dir.size(), Lower(t.dir)) != 0) foreignThreads[m]++;
             }
         }
         CloseHandle(th);
     } while (Thread32Next(s, &te));
     CloseHandle(s);
+    for (auto& [m, count] : foreignThreads) {
+        // un programma installato (es. una shell alternativa) è meno sospetto di una DLL in una cartella qualsiasi
+        bool installed = Contains(Lower(m->path), L"\\program files");
+        Report(installed ? S_MEDIUM : S_HIGH, L"THREAD", F(L"%d thread avviati dal modulo %s esterno al processo: %s", count, SigText(FileSig(m->path)), m->name.c_str()), m->path);
+    }
 }
 
 // ───────────────────────────── 4. integrità del codice (hook / patch) ─────────────────────────────
@@ -969,6 +974,8 @@ static void CheckBoot() {
     }
 }
 
+static void CheckEfiFileOnDisk(const std::wstring& full, const std::wstring& shown);
+
 static void ScanEfiDir(const std::wstring& dir, int depth, int& count) {
     if (depth > 6) return;
     WIN32_FIND_DATAW fd;
@@ -983,6 +990,7 @@ static void ScanEfiDir(const std::wstring& dir, int depth, int& count) {
         count++;
         size_t cut = full.find(L"}\\");
         std::wstring shown = cut == std::wstring::npos ? full : L"ESP:" + full.substr(cut + 1);
+        CheckEfiFileOnDisk(full, shown);
         SigState s = FileSig(full);
         FILETIME lt; SYSTEMTIME st; FileTimeToLocalFileTime(&fd.ftLastWriteTime, &lt); FileTimeToSystemTime(&lt, &st);
         std::wstring when = F(L"modificato %04d-%02d-%02d", st.wYear, st.wMonth, st.wDay);
@@ -1068,14 +1076,14 @@ static std::string BytesToHex(const BYTE* p, size_t n);
 
 // Binari EFI noti, riconosciuti dall'hash Authenticode SHA-256 che il firmware misura nel log TPM (PCR4).
 // L'hash non dipende dal nome né dalla posizione del file: rinominarlo o spostarlo non serve a nasconderlo.
-struct KnownEfi { const char* sha256; Sev sev; const wchar_t* title; };
+struct KnownEfi { const char* sha256; Sev sev; const wchar_t* title; const wchar_t* name; };
 static const KnownEfi kKnownEfi[] = {
     { "ae8b2a05eee456f853b3c0645f9f3ace6c0e11ddcbdf86dbf22692d699063b8c", S_HIGH,
-      L"Linux PreLoader nella catena di avvio: bypass di Secure Boot che fa partire codice EFI non firmato" },
+      L"Linux PreLoader nella catena di avvio: bypass di Secure Boot che fa partire codice EFI non firmato", L"Linux PreLoader" },
     { "3c736406d0519632ff6fe82694a06455eef9674d7df9a0efb5e5eb8d4af05253", S_HIGH,
-      L"HashTool (kit PreLoader) eseguito all'avvio: è stato registrato a mano l'hash di un binario EFI non firmato" },
+      L"HashTool (kit PreLoader) eseguito all'avvio: è stato registrato a mano l'hash di un binario EFI non firmato", L"HashTool del kit PreLoader" },
     { "905138422ac9b8c18f13189c30b06d3be77c097b59058a63c7fe7204f7a33b5e", S_CRITICAL,
-      L"EFI Loader di cheat noto (Xenora) eseguito prima di Windows" },
+      L"EFI Loader di cheat noto (Xenora) eseguito prima di Windows", L"EFI Loader del cheat Xenora" },
 };
 static const KnownEfi* FindKnownEfi(const std::string& sha256) {
     for (auto& k : kKnownEfi) if (sha256 == k.sha256) return &k;
@@ -1685,7 +1693,7 @@ static std::string Sha256Hex(const BYTE* p, size_t n) {
     return st >= 0 ? BytesToHex(hash, 32) : "";
 }
 
-struct Hwid { std::string tpm, smbios, machine; bool genericSerials = false; };
+struct Hwid { std::string tpm, smbios, machine; std::wstring vendor; bool genericSerials = false; };
 static Hwid g_hwid;
 
 static void CollectHwid() {
@@ -1713,6 +1721,7 @@ static void CollectHwid() {
             };
             if (type == 1 && len >= 0x19) {
                 haveUuid = true;
+                g_hwid.vendor = Lower(Wide(str(p[4]).c_str()));     // produttore del PC (serve per confrontarlo con le tabelle ACPI)
                 for (int i = 0; i < 16; i++) if (p[8 + i] != 0x00 && p[8 + i] != 0xFF) uuidGeneric = false;
                 if (!uuidGeneric) g_hwid.smbios = Sha256Hex(p + 8, 16);
             } else if (type == 2 && len >= 8) boardSerial = str(p[7]);
@@ -1737,6 +1746,245 @@ static void CollectHwid() {
         L"TPM " + shortId(g_hwid.tpm) + L" | SMBIOS " + shortId(g_hwid.smbios) + L" | MachineGuid " + shortId(g_hwid.machine));
     if (g_hwid.tpm.empty()) Report(S_LOW, L"HWID", L"Nessuna chiave TPM leggibile: l'identità del PC si basa solo su valori falsificabili via software", L"TPM assente o disattivato nel BIOS");
     if (g_hwid.genericSerials) Report(S_LOW, L"HWID", L"Seriali di scheda madre generici o azzerati", L"Normale su alcune schede economiche, ma è anche l'effetto tipico di uno spoofer HWID");
+}
+
+// ───────────────────────────── 17. cheat EFI: tracce visibili da Windows ─────────────────────────────
+// Un cheat EFI gira prima di Windows e non lascia un driver su disco, ma lascia tracce: da dove è partito il PC,
+// tabelle ACPI aggiunte, il kit di avvio su chiavetta, e ciò che il suo driver inietta nei processi.
+
+// Hash Authenticode SHA-256 di un PE: lo stesso valore che il firmware misura nel log TPM.
+static std::string AuthenticodeSha256(const std::wstring& path) {
+    std::vector<BYTE> d;
+    if (!ReadFileAll(path, d) || d.size() < 0x200 || d[0] != 'M' || d[1] != 'Z') return "";
+    DWORD pe = *(DWORD*)(d.data() + 0x3C);
+    if ((size_t)pe + 0x118 > d.size() || *(DWORD*)(d.data() + pe) != IMAGE_NT_SIGNATURE) return "";
+    WORD magic = *(WORD*)(d.data() + pe + 24);
+    size_t checksum = (size_t)pe + 24 + 64, certdir = (size_t)pe + 24 + (magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC ? 112 : 96) + 4 * 8;
+    if (certdir + 8 > d.size()) return "";
+    DWORD certOff = *(DWORD*)(d.data() + certdir);
+    size_t end = certOff && certOff <= d.size() ? certOff : d.size();
+    if (end < certdir + 8) return "";
+    std::vector<BYTE> h; h.reserve(end);
+    h.insert(h.end(), d.begin(), d.begin() + checksum);                 // tutto tranne: campo checksum,
+    h.insert(h.end(), d.begin() + checksum + 4, d.begin() + certdir);   // voce della tabella certificati,
+    h.insert(h.end(), d.begin() + certdir + 8, d.begin() + end);        // e la firma stessa
+    return Sha256Hex(h.data(), h.size());
+}
+
+static void CheckEfiFileOnDisk(const std::wstring& full, const std::wstring& shown) {
+    if (const KnownEfi* k = FindKnownEfi(AuthenticodeSha256(full)))
+        Report(k->sev, L"EFI", F(L"Binario EFI noto su disco: %s", k->name), shown + L" | riconosciuto dall'hash, indipendentemente dal nome del file");
+}
+
+// cerca kit di avvio EFI (chiavette, cartelle dell'utente)
+static void ScanForEfiKits(const std::wstring& dir, int depth, int& visited, int& efiFiles, const wchar_t* where) {
+    const int kMaxEntries = 80000;      // tetto per cartelle enormi (progetti, librerie di giochi)
+    if (depth > 4 || visited > kMaxEntries) return;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((dir + L"*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    bool hashTool = false, loader = false;
+    std::vector<std::wstring> subdirs;  // prima i file di questa cartella, poi le sottocartelle: così una cartella enorme non nasconde le altre
+    do {
+        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..") || ++visited > kMaxEntries) continue;
+        std::wstring full = dir + fd.cFileName, ln = Lower(fd.cFileName);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && ln != L"node_modules" && ln != L".git") subdirs.push_back(full + L"\\");
+            continue;
+        }
+        if (ln.size() < 4 || ln.compare(ln.size() - 4, 4, L".efi") != 0) continue;
+        efiFiles++;
+        if (ln == L"hashtool.efi") hashTool = true;
+        if (ln == L"loader.efi") loader = true;
+        CheckEfiFileOnDisk(full, full);
+        if (FileSig(full) == SIG_NONE)
+            Report(S_MEDIUM, L"EFI", F(L"Binario EFI non firmato %s: %s", where, fd.cFileName), full + L" | un PC da gioco non ha motivo di avere applicazioni EFI non firmate fuori dalla partizione di avvio");
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    if (hashTool && loader)
+        Report(S_HIGH, L"EFI", F(L"Kit PreLoader completo %s (HashTool.efi + loader.efi)", where), dir + L" | serve ad avviare un loader EFI non firmato aggirando Secure Boot");
+    for (auto& s : subdirs) ScanForEfiKits(s, depth + 1, visited, efiFiles, where);
+}
+static void CheckEfiKits() {
+    int visited = 0, files = 0;
+    wchar_t drives[512];
+    if (GetLogicalDriveStringsW(511, drives))
+        for (wchar_t* d = drives; *d; d += wcslen(d) + 1)
+            if (GetDriveTypeW(d) == DRIVE_REMOVABLE) ScanForEfiKits(d, 0, visited, files, L"su un'unità rimovibile");
+    wchar_t prof[MAX_PATH];
+    if (GetEnvironmentVariableW(L"USERPROFILE", prof, MAX_PATH))
+        for (auto sub : { L"\\Desktop\\", L"\\Downloads\\", L"\\Documents\\" }) { visited = 0; ScanForEfiKits(std::wstring(prof) + sub, 0, visited, files, L"in una cartella dell'utente"); }
+    Report(S_INFO, L"EFI", F(L"%d file .efi trovati tra unità rimovibili e cartelle dell'utente", files));
+}
+
+// voce di avvio UEFI: descrizione + percorso del loader
+static bool ParseBootOption(const BYTE* opt, size_t n, std::wstring& desc, EfiPath& ep) {
+    if (n < 8) return false;
+    WORD pathLen = *(WORD*)(opt + 4);
+    size_t o = 6; desc.clear();
+    while (o + 2 <= n && *(wchar_t*)(opt + o)) { desc += *(wchar_t*)(opt + o); o += 2; }
+    o += 2;
+    if (o + pathLen > n) return false;
+    ep = ParseDevicePath(opt + o, pathLen);
+    return true;
+}
+static bool IsWindowsBootManager(const EfiPath& ep) {
+    std::wstring lf = Lower(ep.file); const wchar_t* w = L"\\efi\\microsoft\\boot\\bootmgfw.efi"; size_t l = wcslen(w);
+    return !ep.usb && !ep.net && !ep.cdrom && lf.size() >= l && lf.compare(lf.size() - l, l, w) == 0;
+}
+// Da quale voce di boot è partito il PC: funziona anche senza TPM. Un loader EFI su chiavetta lascia BootCurrent
+// sulla voce della chiavetta anche se poi avvia Windows normalmente.
+static void CheckBootEntries() {
+    EnablePrivilege(L"SeSystemEnvironmentPrivilege");
+    const wchar_t* guid = L"{8BE4DF61-93CA-11D2-AA0D-00E098032B8C}";
+    WORD cur = 0;
+    if (GetFirmwareEnvironmentVariableW(L"BootCurrent", guid, &cur, sizeof(cur)) != sizeof(cur)) {
+        Report(S_INFO, L"BOOT", g_elevated ? L"Voce di avvio corrente non leggibile (firmware legacy o variabile assente)" : L"Voce di avvio corrente non leggibile (servono privilegi di amministratore)");
+        return;
+    }
+    BYTE buf[4096]; std::wstring desc; EfiPath ep;
+    DWORD n = GetFirmwareEnvironmentVariableW(F(L"Boot%04X", cur).c_str(), guid, buf, sizeof(buf));
+    if (n && ParseBootOption(buf, n, desc, ep)) {
+        std::wstring det = F(L"Boot%04X \"%s\" | %s%s", cur, desc.c_str(), ep.file.empty() ? L"<nessun file: avvio dal dispositivo>" : ep.file.c_str(), ep.usb ? L" | USB" : ep.net ? L" | rete" : ep.cdrom ? L" | CD/DVD" : L"");
+        if (IsWindowsBootManager(ep)) Report(S_INFO, L"BOOT", L"PC avviato dalla voce Windows Boot Manager", det);
+        else Report(S_HIGH, L"BOOT", L"Windows è stato avviato da una voce di boot che NON è Windows Boot Manager", det + L" | tipico di un loader EFI su chiavetta che poi lancia Windows (o di un dual boot)");
+    }
+    WORD order[128]; DWORD on = GetFirmwareEnvironmentVariableW(L"BootOrder", guid, order, sizeof(order));
+    for (DWORD i = 0; i < on / 2; i++) {
+        n = GetFirmwareEnvironmentVariableW(F(L"Boot%04X", order[i]).c_str(), guid, buf, sizeof(buf));
+        if (!n || !ParseBootOption(buf, n, desc, ep) || ep.file.empty() || IsWindowsBootManager(ep)) continue;
+        Report(S_LOW, L"BOOT", F(L"Voce di avvio aggiuntiva con un loader non Microsoft: \"%s\"", desc.c_str()), F(L"Boot%04X | %s", order[i], ep.file.c_str()));
+    }
+}
+
+// Tabelle ACPI: un loader EFI può aggiungerne (es. un dispositivo TPM finto). Restituisce true se la tabella è anomala.
+static bool ClassifyAcpiTable(const BYTE* t, size_t n, const std::wstring& sysVendorLower, Sev& sev, std::wstring& why) {
+    if (n < 36) return false;
+    auto field = [&](size_t off, size_t len) { std::string s((const char*)t + off, len); while (!s.empty() && (s.back() == ' ' || s.back() == 0)) s.pop_back(); return s; };
+    std::string oem = field(10, 6), tid = field(16, 8);
+    auto has = [&](const char* needle) { size_t l = strlen(needle); for (size_t i = 36; i + l <= n; i++) if (!memcmp(t + i, needle, l)) return true; return false; };
+    bool tpmDevice = has("MSFT0101") || has("PNP0C31");
+    if (tid == "TPM2SSDT" && tpmDevice && n < 256) { sev = S_CRITICAL; why = L"corrisponde alla tabella TPM finta installata dal loader EFI Xenora"; return true; }
+    if (tpmDevice && n < 256) { sev = S_HIGH; why = L"tabella minuscola che dichiara un dispositivo TPM: quelle vere contengono anche i metodi di controllo e sono molto più grandi (TPM finto)"; return true; }
+    static const struct { const char* oem; const wchar_t* vendor; } brands[] = { { "DELL", L"dell" }, { "LENOVO", L"lenovo" }, { "HPQOEM", L"hp" }, { "_ASUS_", L"asus" }, { "ACRSYS", L"acer" } };
+    for (auto& b : brands)
+        if (oem == b.oem && !sysVendorLower.empty() && !Contains(sysVendorLower, b.vendor) && !(oem == "HPQOEM" && Contains(sysVendorLower, L"hewlett"))) {
+            sev = S_MEDIUM; why = F(L"tabella marcata %S su un PC di un altro produttore (%s): aggiunta da qualcosa che non è il firmware originale", b.oem, sysVendorLower.c_str()); return true;
+        }
+    return false;
+}
+static void CheckAcpiTables() {
+    HKEY root;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"HARDWARE\\ACPI", 0, KEY_READ, &root) != ERROR_SUCCESS) { Report(S_INFO, L"ACPI", L"Tabelle ACPI non leggibili dal registro"); return; }
+    auto subkeys = [](HKEY k) { std::vector<std::wstring> v; wchar_t nm[256]; for (DWORD i = 0;; i++) { DWORD n = 256; if (RegEnumKeyExW(k, i, nm, &n, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break; v.push_back(nm); } return v; };
+    int total = 0, bad = 0;
+    for (auto& tbl : subkeys(root)) {
+        if (_wcsnicmp(tbl.c_str(), L"SSD", 3) != 0) continue;       // SSDT, SSD1, SSD2...: una chiave per ogni tabella aggiuntiva
+        HKEY k1; if (RegOpenKeyExW(root, tbl.c_str(), 0, KEY_READ, &k1) != ERROR_SUCCESS) continue;
+        for (auto& oem : subkeys(k1)) {
+            HKEY k2; if (RegOpenKeyExW(k1, oem.c_str(), 0, KEY_READ, &k2) != ERROR_SUCCESS) continue;
+            for (auto& tid : subkeys(k2)) {
+                HKEY k3; if (RegOpenKeyExW(k2, tid.c_str(), 0, KEY_READ, &k3) != ERROR_SUCCESS) continue;
+                for (auto& rev : subkeys(k3)) {
+                    std::vector<BYTE> data(1 << 16); DWORD cb = (DWORD)data.size();
+                    if (RegGetValueW(k3, rev.c_str(), L"00000000", RRF_RT_REG_BINARY, nullptr, data.data(), &cb) != ERROR_SUCCESS) continue;
+                    total++;
+                    Sev sev; std::wstring why;
+                    if (ClassifyAcpiTable(data.data(), cb, g_hwid.vendor, sev, why)) {
+                        bad++;
+                        Report(sev, L"ACPI", F(L"Tabella ACPI anomala: %s / %s", oem.c_str(), tid.c_str()),
+                            F(L"%lu byte | %s | TPM realmente funzionante: %s", cb, why.c_str(), g_hwid.tpm.empty() ? L"NO" : L"sì"));
+                    }
+                }
+                RegCloseKey(k3);
+            }
+            RegCloseKey(k2);
+        }
+        RegCloseKey(k1);
+    }
+    RegCloseKey(root);
+    Report(S_INFO, L"ACPI", F(L"%d tabelle ACPI aggiuntive (SSDT) analizzate, %d anomale", total, bad));
+}
+
+// ───────────────────────────── 18. firme di cheat noti (fragili: valgono per una build precisa) ─────────────────────────────
+
+struct PoolTagRow { UCHAR Tag[4]; ULONG PagedAllocs, PagedFrees; SIZE_T PagedUsed; ULONG NonPagedAllocs, NonPagedFrees; SIZE_T NonPagedUsed; };
+static const struct { const char* tag; const wchar_t* what; } kBadPoolTags[] = { { "MyTg", L"driver kernel mappato dal loader EFI Xenora" } };
+static const struct { const wchar_t* name; const wchar_t* what; } kBadMutexes[] = { { L"Global\\Windows.UI.Xaml.Hosting.SiteBridge.v4", L"DLL iniettata da Xenora (finto nome di Windows)" } };
+static const struct { const wchar_t* name; const wchar_t* what; } kBadAtoms[] = { { L"Windows.UI.Input.PointerDevice.Cache.v7", L"DLL iniettata da Xenora (finto nome di Windows)" } };
+static const struct { const wchar_t* domain; const wchar_t* what; } kBadDomains[] = { { L"xenora.cc", L"server del cheat Xenora" } };
+
+static bool DomainMatches(const std::wstring& nameLower, const wchar_t* domain) {
+    size_t l = wcslen(domain);
+    if (nameLower.size() < l || nameLower.compare(nameLower.size() - l, l, domain) != 0) return false;
+    return nameLower.size() == l || nameLower[nameLower.size() - l - 1] == L'.';
+}
+
+static void CheckKnownCheatSignatures() {
+    // tag delle allocazioni kernel: restano nel conteggio anche dopo che la memoria è stata liberata
+    std::vector<BYTE> buf;
+    if (QuerySystem((SYSTEM_INFORMATION_CLASS)22, buf) && buf.size() >= 8) {
+        ULONG count = *(ULONG*)buf.data();
+        auto rows = (PoolTagRow*)(buf.data() + 8);
+        if (8 + (size_t)count * sizeof(PoolTagRow) <= buf.size())
+            for (ULONG i = 0; i < count; i++)
+                for (auto& b : kBadPoolTags)
+                    if (!memcmp(rows[i].Tag, b.tag, 4) && (rows[i].PagedAllocs || rows[i].NonPagedAllocs))
+                        Report(S_HIGH, L"FIRMA", F(L"Tag di memoria kernel '%S' presente: %s", b.tag, b.what),
+                            F(L"allocazioni non paginate %lu (liberate %lu), paginate %lu (liberate %lu)", rows[i].NonPagedAllocs, rows[i].NonPagedFrees, rows[i].PagedAllocs, rows[i].PagedFrees));
+    } else Report(S_INFO, L"FIRMA", L"Tag di memoria kernel non interrogabili");
+
+    for (auto& m : kBadMutexes) {
+        HANDLE h = OpenMutexW(SYNCHRONIZE, FALSE, m.name);
+        if (h || GetLastError() == ERROR_ACCESS_DENIED) Report(S_HIGH, L"FIRMA", F(L"Oggetto di sistema usato come marcatore di iniezione: %s", m.name), m.what);
+        if (h) CloseHandle(h);
+    }
+    for (auto& a : kBadAtoms)
+        if (GlobalFindAtomW(a.name)) Report(S_HIGH, L"FIRMA", F(L"Atom globale usato come marcatore di iniezione: %s", a.name), a.what);
+
+    // cache DNS: quali nomi ha risolto di recente questo PC
+    struct DnsEntry { DnsEntry* next; PWSTR name; WORD type; WORD dataLen; DWORD flags; };
+    HMODULE dns = LoadLibraryW(L"dnsapi.dll");
+    auto getTable = dns ? (BOOL(WINAPI*)(DnsEntry**))GetProcAddress(dns, "DnsGetCacheDataTable") : nullptr;
+    DnsEntry* e = nullptr; int names = 0;
+    if (getTable && getTable(&e)) {
+        for (; e; e = e->next) {
+            if (!e->name) continue;
+            names++;
+            std::wstring ln = Lower(e->name);
+            for (auto& d : kBadDomains) if (DomainMatches(ln, d.domain)) Report(S_HIGH, L"FIRMA", F(L"Il PC ha risolto di recente un dominio di cheat: %s", e->name), d.what);
+        }
+        Report(S_INFO, L"FIRMA", F(L"%d nomi nella cache DNS confrontati con i domini noti", names));
+    } else Report(S_INFO, L"FIRMA", L"Cache DNS non leggibile");
+}
+
+// ───────────────────────────── 19. Generic Injection: tutti i processi ─────────────────────────────
+// Un driver (anche mappato da EFI) deve comunque iniettare codice in un processo user-mode per fare qualcosa di utile.
+// Si cercano in OGNI processo PE mappati a mano e thread che partono fuori dai moduli.
+
+static void CheckAllProcessesInjection(DWORD gamePid) {
+    // processi di sistema sempre presenti: i bersagli preferiti per nascondere una DLL. Qui la soglia è più bassa.
+    static const wchar_t* watch[] = { L"onedrive.exe", L"explorer.exe", L"svchost.exe", L"runtimebroker.exe", L"dllhost.exe", L"sihost.exe", L"taskhostw.exe",
+        L"ctfmon.exe", L"spoolsv.exe", L"winlogon.exe", L"lsass.exe", L"fontdrvhost.exe", L"dwm.exe", L"conhost.exe", L"smartscreen.exe", L"securityhealthsystray.exe",
+        L"textinputhost.exe", L"audiodg.exe", L"services.exe", L"wmiprvse.exe", L"searchindexer.exe", L"notepad.exe" };
+    int scanned = 0, denied = 0; size_t before = g_findings.size();
+    for (auto& [pid, name] : ProcessList()) {
+        std::wstring ln = Lower(name);
+        if (pid == 0 || pid == 4 || pid == GetCurrentProcessId() || pid == gamePid || IsOverlayHost(ln)) continue;
+        Target t; t.pid = pid;
+        if (!OpenTarget(t)) { denied++; continue; }
+        scanned++;
+        LoadModules(t); LoadRegions(t);
+        bool watched = false; for (auto w : watch) if (ln == w) watched = true;
+        g_ctx = F(L"[%s pid %lu] ", name.c_str(), pid);
+        g_minSev = watched ? S_HIGH : S_CRITICAL;      // negli altri processi solo i segnali certi, per non annegare nel rumore
+        CheckMemory(t);
+        CheckThreads(t);
+        g_ctx.clear(); g_minSev = S_INFO;
+        CloseHandle(t.h);
+    }
+    Report(S_INFO, L"INJECTION", F(L"%d processi analizzati, %d non accessibili, %zu segnalazioni", scanned, denied, g_findings.size() - before),
+        denied && !g_elevated ? L"riesegui come amministratore per analizzare anche i processi di sistema" : L"");
 }
 
 // ───────────────────────────── main ─────────────────────────────
@@ -1882,6 +2130,49 @@ static int RunLogicTests() {
     check(AnalyzeTcgLog(makeLog(clean, ldr, sizeof(ldr)), L"test") >= 1, L"Pre-boot: loader.efi ricompilato (hash sconosciuto) -> riconosciuto dal nome");
     g_minSev = savedMin;
 
+    // tabella ACPI: la SSDT con il TPM finto così com'è dentro il loader di Xenora, e casi legittimi
+    std::vector<BYTE> fakeTpm;
+    HexToBytes("535344544e000000022144454c4c202054504d325353445401000000494e544c2003202010245f53425f5b821b54504d5f085f4849440d4d534654303130310008"
+               "5f5354410a0f085f43725311110a0e860900010000d4fe0000050000007900", fakeTpm);
+    Sev sv = S_INFO; std::wstring why;
+    check(fakeTpm.size() == 96 && ClassifyAcpiTable(fakeTpm.data(), fakeTpm.size(), L"hp", sv, why) && sv == S_CRITICAL, L"ACPI: tabella TPM finta di Xenora -> riconosciuta");
+    std::vector<BYTE> renamedTbl = fakeTpm; memcpy(renamedTbl.data() + 10, "ALASKA", 6); memcpy(renamedTbl.data() + 16, "A M I   ", 8);
+    check(ClassifyAcpiTable(renamedTbl.data(), renamedTbl.size(), L"hp", sv, why) && sv == S_HIGH, L"ACPI: stessa tabella con nomi cambiati -> riconosciuta come TPM finto generico");
+    std::vector<BYTE> cpuTbl(600, 0); memcpy(cpuTbl.data(), "SSDT", 4); memcpy(cpuTbl.data() + 10, "PmRef ", 6); memcpy(cpuTbl.data() + 16, "Cpu0Ist ", 8);
+    check(!ClassifyAcpiTable(cpuTbl.data(), cpuTbl.size(), L"hp", sv, why), L"ACPI: tabella normale del processore -> ignorata");
+    std::vector<BYTE> dellTbl = cpuTbl; memcpy(dellTbl.data() + 10, "DELL  ", 6);
+    check(ClassifyAcpiTable(dellTbl.data(), dellTbl.size(), L"hp", sv, why) && sv == S_MEDIUM && !ClassifyAcpiTable(dellTbl.data(), dellTbl.size(), L"dell inc.", sv, why),
+        L"ACPI: tabella Dell su PC HP -> sospetta; su PC Dell -> ignorata");
+
+    // voce di avvio UEFI
+    auto makeOption = [&](const wchar_t* desc, size_t descBytes, bool usbDev, const wchar_t* file, size_t fileBytes) {
+        std::vector<BYTE> path, opt;
+        auto pnode = [&](BYTE type, BYTE sub, const void* data, size_t n) { path.push_back(type); path.push_back(sub); WORD len = (WORD)(n + 4); path.insert(path.end(), (BYTE*)&len, (BYTE*)&len + 2); path.insert(path.end(), (const BYTE*)data, (const BYTE*)data + n); };
+        BYTE usbNode[2] = { 1, 0 }, hdNode[38] = {};
+        if (usbDev) pnode(3, 5, usbNode, 2); else pnode(4, 1, hdNode, sizeof(hdNode));
+        if (file) pnode(4, 4, file, fileBytes);
+        pnode(0x7F, 0xFF, nullptr, 0);
+        DWORD attr = 1; WORD plen = (WORD)path.size();
+        opt.insert(opt.end(), (BYTE*)&attr, (BYTE*)&attr + 4); opt.insert(opt.end(), (BYTE*)&plen, (BYTE*)&plen + 2);
+        opt.insert(opt.end(), (const BYTE*)desc, (const BYTE*)desc + descBytes); opt.insert(opt.end(), path.begin(), path.end());
+        return opt;
+    };
+    std::wstring bd; EfiPath bp;
+    const wchar_t wbm[] = L"Windows Boot Manager", usbd[] = L"UEFI: USB Flash Disk", grub[] = L"ubuntu", shim[] = L"\\EFI\\ubuntu\\shimx64.efi";
+    auto o1 = makeOption(wbm, sizeof(wbm), false, bootmgr, sizeof(bootmgr));
+    check(ParseBootOption(o1.data(), o1.size(), bd, bp) && bd == wbm && IsWindowsBootManager(bp), L"Boot: voce Windows Boot Manager -> normale");
+    auto o2 = makeOption(usbd, sizeof(usbd), true, nullptr, 0);
+    check(ParseBootOption(o2.data(), o2.size(), bd, bp) && bp.usb && !IsWindowsBootManager(bp), L"Boot: avvio da chiavetta USB -> segnalato");
+    auto o3 = makeOption(wbm, sizeof(wbm), true, bootmgr, sizeof(bootmgr));
+    check(ParseBootOption(o3.data(), o3.size(), bd, bp) && !IsWindowsBootManager(bp), L"Boot: bootmgfw.efi ma su USB -> segnalato");
+    auto o4 = makeOption(grub, sizeof(grub), false, shim, sizeof(shim));
+    check(ParseBootOption(o4.data(), o4.size(), bd, bp) && !IsWindowsBootManager(bp), L"Boot: loader non Microsoft su disco -> segnalato");
+    BYTE junk[5] = { 1, 0, 0, 0, 0xFF };
+    check(!ParseBootOption(junk, sizeof(junk), bd, bp), L"Boot: voce corrotta -> scartata senza letture fuori buffer");
+
+    check(DomainMatches(L"sync.xenora.cc", L"xenora.cc") && DomainMatches(L"xenora.cc", L"xenora.cc") && !DomainMatches(L"notxenora.cc", L"xenora.cc") && !DomainMatches(L"xenora.cc.example.com", L"xenora.cc"),
+        L"Firme: confronto dei domini (sottodomini sì, nomi simili no)");
+
     check(IsVulnDriver(L"iqvw64e.sys") && !IsVulnDriver(L"ntfs.sys"), L"Driver: lista dei driver vulnerabili");
     check(RiskyDir(L"c:\\users\\x\\appdata\\local\\temp\\a.sys") && !RiskyDir(L"c:\\windows\\system32\\drivers\\a.sys"), L"Percorsi: cartelle a rischio");
     Out(F(L"%d test falliti\n", fails));
@@ -1903,6 +2194,13 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--watch" && i + 1 < argc) watch = _wtoi(argv[++i]);
         else if (a == L"-h" || a == L"--help" || a == L"/?") help = true;
         else if (a == L"--selftest") return RunLogicTests();
+        else if (a == L"--efi-scan" && i + 1 < argc) {      // controlla solo una cartella (es. una chiavetta) alla ricerca di binari EFI
+            std::wstring dir = argv[++i]; if (!dir.empty() && dir.back() != L'\\') dir += L'\\';
+            int visited = 0, files = 0;
+            ScanForEfiKits(dir, 0, visited, files, L"nella cartella indicata");
+            Out(F(L"%d file .efi esaminati, %zu segnalazioni\n", files, g_findings.size()));
+            return g_findings.empty() ? 0 : 2;
+        }
         else targetArg = a;
     }
     SetConsoleTextAttribute(g_con, 11);
@@ -1915,6 +2213,7 @@ int wmain(int argc, wchar_t** argv) {
             L"  --json file       salva il report in JSON\n"
             L"  --api URL         invia il report cifrato al tuo server (es. https://ac.tuodominio.it)\n"
             L"  --player ID       identificativo del giocatore incluso nel report (es. licenza/Discord ID)\n"
+            L"  --efi-scan DIR    controlla solo una cartella o una chiavetta alla ricerca di binari EFI sospetti\n"
             L"  --watch N         riscansiona il processo ogni N secondi finché è vivo (Ctrl+C per uscire)\n\n"
             L"Codice di uscita: 0 = pulito, 1 = sospetto, 2 = rilevamento grave\n"
             L"Va eseguito come amministratore per avere tutti i controlli.\n");
@@ -1940,6 +2239,12 @@ int wmain(int argc, wchar_t** argv) {
     CheckEsp();
     Section(L"Pre-boot: catena EFI dal log TPM");
     CheckMeasuredBoot();
+    Section(L"Cheat EFI: voce di avvio, tabelle ACPI, kit su disco");
+    CheckBootEntries();
+    CheckAcpiTables();
+    CheckEfiKits();
+    Section(L"Firme di cheat noti");
+    CheckKnownCheatSignatures();
     Section(L"Hardware: dispositivi DMA");
     CheckDmaDevices();
     Section(L"Tracce forensi / anti-forensics");
@@ -1978,6 +2283,8 @@ int wmain(int argc, wchar_t** argv) {
     Section(L"Streamproof / host overlay (NVIDIA, AMD, Discord...)");
     CheckStreamproofWindows();
     CheckOverlayHosts(haveTarget ? t.pid : 0);
+    Section(L"Generic Injection: tutti i processi");
+    CheckAllProcessesInjection(haveTarget ? t.pid : 0);
 
     int counts[5] = {}, score = 0;
     static const int weight[] = { 0, 1, 5, 25, 100 };
