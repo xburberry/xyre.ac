@@ -24,6 +24,8 @@
 #include <winhttp.h>
 #include <ncrypt.h>
 #include <fltuser.h>
+#include <evntrace.h>
+#include <evntcons.h>
 #include <intrin.h>
 #include "acs_config.h"     // chiave pubblica del server e URL API di default (generato da server/keygen.js)
 #include <cstdio>
@@ -1109,6 +1111,8 @@ static std::wstring NormalizeDriverPath(const std::wstring& raw) {
     return p;
 }
 
+static std::wstring VersionString(const std::wstring& path, const wchar_t* field);
+
 static void CheckDrivers() {
     std::vector<BYTE> buf;
     if (!QuerySystem(SysModuleInformation, buf)) { Report(S_INFO, L"DRIVER", L"Impossibile enumerare i driver caricati"); return; }
@@ -1122,6 +1126,12 @@ static void CheckDrivers() {
         if (IsVulnDriver(name)) {
             Report(name == L"procexp152.sys" ? S_LOW : S_CRITICAL, L"DRIVER", F(L"Driver vulnerabile/abusabile caricato: %s", name.c_str()),
                 path + L" | usato da mapper (kdmapper ecc.) per ottenere lettura/scrittura kernel"); bad++;
+        } else {
+            // i mapper copiano il driver vulnerabile con un nome casuale: il nome originale resta scritto nelle risorse del file
+            std::wstring orig = Lower(VersionString(path, L"OriginalFilename"));
+            if (!orig.empty() && orig != name && IsVulnDriver(orig) && orig != L"procexp152.sys") {
+                Report(S_CRITICAL, L"DRIVER", F(L"Driver vulnerabile caricato sotto falso nome: %s è in realtà %s", name.c_str(), orig.c_str()), path + L" | copia rinominata per sfuggire alle liste di blocco"); bad++;
+            }
         }
         SigState s = FileSig(path);
         if (s == SIG_ERROR) {
@@ -2492,6 +2502,168 @@ static void CheckProcessSpoofing() {
     Report(S_INFO, L"SPOOF", F(L"%d processi controllati per identità falsificata", checked));
 }
 
+// ───────────────────────────── 22. monitor in tempo reale ─────────────────────────────
+// Un anti-cheat con driver riceve dal kernel una notifica per ogni processo, thread e modulo caricato. Da user-mode
+// lo stesso flusso di eventi si ottiene da ETW (il tracciamento di Windows): non si può bloccare nulla, ma si vede
+// tutto nel momento in cui accade, anche ciò che dura un istante e che una scansione periodica non coglierebbe.
+
+static const GUID kSystemTraceGuid = { 0x9e814aad, 0x3204, 0x11d2, { 0x9a, 0x82, 0x00, 0x60, 0x08, 0xa8, 0x69, 0x39 } };
+static const GUID kEtwProcessGuid = { 0x3d6fa8d0, 0xfe05, 0x11d0, { 0x9d, 0xda, 0x00, 0xc0, 0x4f, 0xd7, 0xba, 0x7c } };
+static const GUID kEtwThreadGuid = { 0x3d6fa8d1, 0xfe05, 0x11d0, { 0x9d, 0xda, 0x00, 0xc0, 0x4f, 0xd7, 0xba, 0x7c } };
+static const GUID kEtwImageGuid = { 0x2cb15d1d, 0x5fc1, 0x11d2, { 0xab, 0xe1, 0x00, 0xa0, 0xc9, 0x11, 0xf5, 0x18 } };
+static const wchar_t* kEtwSession = L"xyre-live-monitor";
+
+struct LiveEvent { int kind; DWORD pid, other; u64 addr; std::wstring text; };      // kind: 1 thread remoto, 2 DLL nel gioco, 3 driver, 4 processo avviato
+static struct { CRITICAL_SECTION lock; std::vector<LiveEvent> queue; DWORD gamePid; TRACEHANDLE session, consumer; HANDLE thread; bool on; int seen[5];
+                volatile LONG total, byClass[3]; ULONG consumerStatus; } g_live;
+
+static void LivePush(LiveEvent&& e) {
+    EnterCriticalSection(&g_live.lock);
+    if (g_live.queue.size() < 5000) g_live.queue.push_back(std::move(e));
+    LeaveCriticalSection(&g_live.lock);
+}
+static void WINAPI LiveCallback(PEVENT_RECORD r) {
+    const GUID& g = r->EventHeader.ProviderId;
+    UCHAR op = r->EventHeader.EventDescriptor.Opcode;
+    const BYTE* d = (const BYTE*)r->UserData; USHORT n = r->UserDataLength;
+    DWORD by = r->EventHeader.ProcessId;                // il processo che ha causato l'evento
+    InterlockedIncrement(&g_live.total);
+    if (IsEqualGUID(g, kEtwProcessGuid)) InterlockedIncrement(&g_live.byClass[0]);
+    else if (IsEqualGUID(g, kEtwThreadGuid)) InterlockedIncrement(&g_live.byClass[1]);
+    else if (IsEqualGUID(g, kEtwImageGuid)) InterlockedIncrement(&g_live.byClass[2]);
+    if (IsEqualGUID(g, kEtwThreadGuid) && op == 1 && n >= 56) {
+        DWORD pid = *(DWORD*)d;
+        if (pid == g_live.gamePid && by != pid && by != 0 && by != 4 && by != 0xFFFFFFFF) LivePush({ 1, pid, by, *(u64*)(d + 48), L"" });
+    } else if (IsEqualGUID(g, kEtwImageGuid) && op == 10 && n > 58) {
+        DWORD pid = *(DWORD*)(d + 16);
+        if (pid == g_live.gamePid || pid == 0) {
+            size_t chars = (n - 56) / 2; const wchar_t* w = (const wchar_t*)(d + 56);
+            LivePush({ pid == 0 ? 3 : 2, pid, 0, *(u64*)d, std::wstring(w, wcsnlen(w, chars)) });
+        }
+    } else if (IsEqualGUID(g, kEtwProcessGuid) && op == 1 && n >= 16) LivePush({ 4, *(DWORD*)(d + 8), *(DWORD*)(d + 12), 0, L"" });
+}
+static DWORD WINAPI LiveConsumer(LPVOID) { g_live.consumerStatus = ProcessTrace(&g_live.consumer, 1, nullptr, nullptr); return 0; }
+
+static bool StartLiveMonitor(DWORD gamePid) {
+    if (!g_elevated) { Report(S_INFO, L"LIVE", L"Monitor in tempo reale non avviato (servono privilegi di amministratore)"); return false; }
+    InitializeCriticalSection(&g_live.lock);
+    g_live.gamePid = gamePid;
+    size_t size = sizeof(EVENT_TRACE_PROPERTIES) + 1024;
+    std::vector<BYTE> buf(size);
+    auto fill = [&]() {
+        memset(buf.data(), 0, size);
+        auto p = (EVENT_TRACE_PROPERTIES*)buf.data();
+        // sessione di sistema privata (Windows 8+): GUID proprio, non quello del "NT Kernel Logger" che può essere già in uso
+        static const GUID own = { 0x7c1d2b4e, 0x5a13, 0x4f0b, { 0x9c, 0x2a, 0x61, 0x78, 0x79, 0x72, 0x65, 0x01 } };
+        p->Wnode.BufferSize = (ULONG)size; p->Wnode.Guid = own; p->Wnode.Flags = WNODE_FLAG_TRACED_GUID; p->Wnode.ClientContext = 1;
+        p->BufferSize = 64; p->MinimumBuffers = 16; p->MaximumBuffers = 64; p->FlushTimer = 1;
+        p->LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE;
+        p->EnableFlags = EVENT_TRACE_FLAG_PROCESS | EVENT_TRACE_FLAG_THREAD | EVENT_TRACE_FLAG_IMAGE_LOAD;
+        p->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
+        return p;
+    };
+    ULONG st = StartTraceW(&g_live.session, kEtwSession, fill());
+    if (st == ERROR_ALREADY_EXISTS) {       // residuo di un'esecuzione interrotta: si chiude e si riapre
+        ControlTraceW(0, kEtwSession, fill(), EVENT_TRACE_CONTROL_STOP);
+        st = StartTraceW(&g_live.session, kEtwSession, fill());
+    }
+    if (st != ERROR_SUCCESS) { Report(S_INFO, L"LIVE", F(L"Monitor in tempo reale non disponibile (errore %lu)", st)); return false; }
+    EVENT_TRACE_LOGFILEW lf{};
+    lf.LoggerName = (LPWSTR)kEtwSession; lf.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD; lf.EventRecordCallback = LiveCallback;
+    g_live.consumer = OpenTraceW(&lf);
+    if (g_live.consumer == INVALID_PROCESSTRACE_HANDLE) { ControlTraceW(g_live.session, nullptr, fill(), EVENT_TRACE_CONTROL_STOP); Report(S_INFO, L"LIVE", L"Monitor in tempo reale: impossibile leggere gli eventi"); return false; }
+    g_live.thread = CreateThread(nullptr, 0, LiveConsumer, nullptr, 0, nullptr);
+    g_live.on = true;
+    Report(S_INFO, L"LIVE", L"Monitor in tempo reale attivo: thread remoti, DLL caricate nel gioco, driver e processi avviati");
+    return true;
+}
+static void StopLiveMonitor() {
+    if (!g_live.on) return;
+    std::vector<BYTE> buf(sizeof(EVENT_TRACE_PROPERTIES) + 1024);
+    auto p = (EVENT_TRACE_PROPERTIES*)buf.data(); p->Wnode.BufferSize = (ULONG)buf.size(); p->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
+    ControlTraceW(g_live.session, nullptr, p, EVENT_TRACE_CONTROL_STOP);
+    WaitForSingleObject(g_live.thread, 3000);
+    CloseTrace(g_live.consumer);
+    g_live.on = false;
+    Report(S_INFO, L"LIVE", F(L"Monitor chiuso: %d thread remoti, %d DLL caricate nel gioco, %d driver caricati, %d processi avviati", g_live.seen[1], g_live.seen[2], g_live.seen[3], g_live.seen[4]),
+        F(L"eventi ricevuti dal sistema: %ld (processi %ld, thread %ld, moduli %ld) | stato lettore %lu", g_live.total, g_live.byClass[0], g_live.byClass[1], g_live.byClass[2], g_live.consumerStatus));
+}
+// elabora gli eventi raccolti finora (chiamata dal thread principale: l'unico che scrive i rilevamenti)
+static void DrainLiveMonitor(Target& t) {
+    if (!g_live.on) return;
+    std::vector<LiveEvent> evs;
+    EnterCriticalSection(&g_live.lock); evs.swap(g_live.queue); LeaveCriticalSection(&g_live.lock);
+    if (evs.empty()) return;
+    auto procs = ProcessList();
+    std::wstring win = Lower(WinDir()) + L"\\", gameDir = Lower(t.dir) + L"\\";
+    for (auto& e : evs) {
+        g_live.seen[e.kind]++;
+        if (e.kind == 1) {
+            std::wstring path = ProcPath(e.other), name = procs.count(e.other) ? procs[e.other] : L"<processo già chiuso>";
+            SigState s = path.empty() ? SIG_ERROR : FileSig(path);
+            bool windowsOwn = s == SIG_TRUSTED && Lower(path).compare(0, win.size(), win) == 0;
+            Report(windowsOwn ? S_LOW : S_CRITICAL, L"LIVE", F(L"Thread creato nel gioco da un altro processo: %s (pid %lu, %s)", name.c_str(), e.other, SigText(s)),
+                F(L"%s | il thread parte da %s | è il momento esatto di un'iniezione", path.c_str(), DescribeAddr(t, e.addr).c_str()));
+        } else if (e.kind == 2) {
+            std::wstring path = DeviceToDos(e.text), lp = Lower(path);
+            SigState s = FileSig(path);
+            if (s == SIG_TRUSTED) continue;
+            bool inGame = lp.compare(0, gameDir.size(), gameDir) == 0;
+            Report(inGame ? S_LOW : S_HIGH, L"LIVE", F(L"DLL %s caricata nel gioco durante il monitoraggio: %s", SigText(s), BaseName(path).c_str()),
+                F(L"%s | base 0x%llX%s", path.c_str(), e.addr, inGame ? L"" : L" | fuori dalla cartella del gioco: registrata anche se viene scaricata subito dopo"));
+        } else if (e.kind == 3) {
+            std::wstring path = DeviceToDos(e.text), name = Lower(BaseName(path));
+            if (name.size() < 4 || name.compare(name.size() - 4, 4, L".sys") != 0) continue;       // nel processo di sistema passano anche DLL del kernel
+            SigState s = FileSig(path);
+            bool vuln = IsVulnDriver(name) && name != L"procexp152.sys";
+            if (vuln) Report(S_CRITICAL, L"LIVE", F(L"Driver vulnerabile caricato durante la sessione: %s", name.c_str()), path + L" | è il passo con cui un mapper ottiene accesso al kernel, visto mentre accade");
+            else if (s != SIG_TRUSTED) Report(S_HIGH, L"LIVE", F(L"Driver %s caricato durante la sessione: %s", SigText(s), name.c_str()), path);
+            else if (RiskyDir(Lower(path)) || Contains(Lower(path), L"\\users\\")) Report(S_HIGH, L"LIVE", F(L"Driver caricato da una cartella utente durante la sessione: %s", name.c_str()), path);
+            else Report(S_INFO, L"LIVE", F(L"Driver caricato durante la sessione: %s", name.c_str()), path);
+        } else if (e.kind == 4) {
+            std::wstring name = procs.count(e.pid) ? procs[e.pid] : L"", path = ProcPath(e.pid);
+            if (!name.empty() && IsTraceName(Lower(name))) Report(S_MEDIUM, L"LIVE", F(L"Tool noto avviato durante la sessione: %s (pid %lu)", name.c_str(), e.pid), path);
+        }
+    }
+}
+
+// sorveglianza del registro: un nuovo servizio di tipo driver creato mentre il gioco è aperto
+static struct { HKEY key; HANDLE ev; std::set<std::wstring> known; } g_svcWatch;
+static std::map<std::wstring, std::wstring> DriverServices() {
+    std::map<std::wstring, std::wstring> out; HKEY root;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services", 0, KEY_READ, &root) != ERROR_SUCCESS) return out;
+    wchar_t sub[256];
+    for (DWORD i = 0;; i++) {
+        DWORD n = 256;
+        if (RegEnumKeyExW(root, i, sub, &n, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+        DWORD type = 0, cb = sizeof(type);
+        if (RegGetValueW(root, sub, L"Type", RRF_RT_REG_DWORD, nullptr, &type, &cb) != ERROR_SUCCESS || (type != 1 && type != 2)) continue;
+        wchar_t img[1024] = L""; cb = sizeof(img);
+        RegGetValueW(root, sub, L"ImagePath", RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, nullptr, img, &cb);
+        out[Lower(sub)] = img;
+    }
+    RegCloseKey(root);
+    return out;
+}
+static void ArmServiceWatch() { RegNotifyChangeKeyValue(g_svcWatch.key, TRUE, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET, g_svcWatch.ev, TRUE); }
+static void StartServiceWatch() {
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services", 0, KEY_NOTIFY | KEY_READ, &g_svcWatch.key) != ERROR_SUCCESS) return;
+    g_svcWatch.ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    for (auto& [name, img] : DriverServices()) g_svcWatch.known.insert(name);
+    ArmServiceWatch();
+}
+static void PollServiceWatch() {
+    if (!g_svcWatch.ev || WaitForSingleObject(g_svcWatch.ev, 0) != WAIT_OBJECT_0) return;
+    for (auto& [name, img] : DriverServices()) {
+        if (!g_svcWatch.known.insert(name).second) continue;
+        std::wstring li = Lower(img), bn = Lower(BaseName(NormalizeDriverPath(img)));
+        bool vuln = IsVulnDriver(bn) && bn != L"procexp152.sys", risky = RiskyDir(li) || Contains(li, L"\\users\\");
+        Report(vuln || risky ? S_CRITICAL : S_HIGH, L"LIVE", F(L"Nuovo servizio driver registrato durante la sessione: '%s'", name.c_str()),
+            img + (vuln ? L" | DRIVER VULNERABILE" : L"") + (risky ? L" | da cartella utente" : L"") + L" | qualcuno sta installando un driver mentre il gioco è aperto");
+    }
+    ArmServiceWatch();
+}
+
 // ───────────────────────────── main ─────────────────────────────
 
 static DWORD FindTarget(const std::wstring& arg) {
@@ -2505,7 +2677,9 @@ static DWORD FindTarget(const std::wstring& arg) {
 }
 
 static bool OpenTarget(Target& t) {
-    t.h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, t.pid);
+    // SYNCHRONIZE serve per sapere quando il processo termina (modalità --watch)
+    t.h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | SYNCHRONIZE, FALSE, t.pid);
+    if (!t.h) t.h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, t.pid);
     if (!t.h) return false;
     BOOL wow = FALSE; IsWow64Process(t.h, &wow); t.is32 = wow != 0;
     t.path = ProcPath(t.pid); t.dir = DirName(t.path);
@@ -2800,11 +2974,22 @@ int wmain(int argc, wchar_t** argv) {
         else {
             haveTarget = true;
             Out(F(L"\nTarget: %s (pid %lu, %s)\n", t.path.c_str(), t.pid, t.is32 ? L"32 bit" : L"64 bit"));
+            if (watch > 0) {        // il monitor parte prima della scansione: così vede anche ciò che accade mentre la scansione è in corso
+                Section(L"Monitor in tempo reale");
+                StartLiveMonitor(t.pid);
+                StartServiceWatch();
+            }
             ScanTarget(t, false);
             if (watch > 0) {
                 SetConsoleCtrlHandler(CtrlHandler, TRUE);
                 Out(F(L"\nMonitoraggio continuo ogni %d s (Ctrl+C per terminare); verranno mostrati solo i nuovi rilevamenti.\n", watch));
-                while (!g_stop && WaitForSingleObject(t.h, watch * 1000) == WAIT_TIMEOUT) ScanTarget(t, true);
+                int tick = 0;
+                while (!g_stop && WaitForSingleObject(t.h, 1000) == WAIT_TIMEOUT) {
+                    DrainLiveMonitor(t); PollServiceWatch();        // gli eventi in diretta si elaborano ogni secondo
+                    if (++tick % watch == 0) ScanTarget(t, true);
+                }
+                DrainLiveMonitor(t); PollServiceWatch();
+                StopLiveMonitor();
             }
         }
     } else {

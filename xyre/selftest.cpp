@@ -9,6 +9,10 @@
 #pragma comment(lib, "user32.lib")
 
 static DWORD WINAPI Sleeper(LPVOID) { Sleep(INFINITE); return 0; }
+// ogni pochi secondi carica e scarica la DLL di prova: serve a verificare il monitor in tempo reale
+static DWORD WINAPI Reloader(LPVOID) {
+    for (;;) { Sleep(4000); if (HMODULE m = LoadLibraryW(L"acs_test_loader.dll")) FreeLibrary(m); }
+}
 static const wchar_t* kTargetTitle = L"xyre.ac selftest target";
 
 static HWND MakeWindow(const wchar_t* cls, const wchar_t* title, DWORD ex, DWORD style, RECT r) {
@@ -23,6 +27,18 @@ static void Pump() { MSG m; while (GetMessageW(&m, nullptr, 0, 0) > 0) { Transla
 
 // modalità "--overlay <pid>": un SECONDO processo che simula un cheat external streamproof:
 // finestra trasparente click-through sopra il bersaglio, esclusa dalla cattura, più un handle di scrittura sul bersaglio
+// modalità "--remotethread <pid>": crea nel bersaglio di prova un thread innocuo (esegue Sleep ed esce).
+// Simula il gesto di un injector verso il NOSTRO processo di test, per verificare il monitor in tempo reale.
+static int RemoteThreadMode(DWORD pid) {
+    HANDLE h = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE, FALSE, pid);
+    if (!h) { printf("apertura fallita %lu\n", GetLastError()); return 1; }
+    HANDLE th = CreateRemoteThread(h, nullptr, 0, (LPTHREAD_START_ROUTINE)Sleep, (LPVOID)500, 0, nullptr);
+    printf("thread remoto %p\n", (void*)th);
+    if (th) { WaitForSingleObject(th, 3000); CloseHandle(th); }
+    Sleep(8000);        // resta vivo qualche secondo: lo scanner deve poter leggere chi è stato
+    return 0;
+}
+
 static int OverlayMode(DWORD pid) {
     HWND target = FindWindowW(nullptr, kTargetTitle);
     RECT r{ 100, 100, 580, 420 };
@@ -46,6 +62,7 @@ static int OverlayMode(DWORD pid) {
 
 int main(int argc, char** argv) {
     if (argc >= 3 && !strcmp(argv[1], "--overlay")) return OverlayMode(strtoul(argv[2], nullptr, 10));
+    if (argc >= 3 && !strcmp(argv[1], "--remotethread")) return RemoteThreadMode(strtoul(argv[2], nullptr, 10));
     // "--idle": non fa nulla (serve quando il file viene copiato con il nome di un processo di sistema)
     if (argc >= 2 && !strcmp(argv[1], "--idle")) { Sleep(INFINITE); return 0; }
     // "--pebspoof": riscrive nel proprio PEB il percorso dell'eseguibile per farsi passare per un altro programma
@@ -114,6 +131,7 @@ int main(int argc, char** argv) {
 
     printf("selftest pronto, pid %lu\n", GetCurrentProcessId());
     fflush(stdout);
+    CreateThread(nullptr, 0, Reloader, nullptr, 0, nullptr);
     // finestra del "gioco" (serve per provare il rilevamento degli overlay)
     MakeWindow(L"AcsTestTarget", kTargetTitle, 0, WS_OVERLAPPEDWINDOW, RECT{ 100, 100, 580, 420 });
     Pump();
