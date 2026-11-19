@@ -1064,18 +1064,33 @@ static EfiPath ParseDevicePath(const BYTE* p, size_t len) {
     return r;
 }
 
-static void CheckMeasuredBoot() {
-    std::vector<BYTE> log; std::wstring source;
-    if (!GetTcgLog(log, source) || log.size() < 64) {
-        Report(S_LOW, L"PREBOOT", L"Nessun log TPM di measured boot disponibile: la catena di pre-boot (EFI) non è verificabile", L"TPM assente/disattivato oppure servono privilegi di amministratore");
-        return;
-    }
+static std::string BytesToHex(const BYTE* p, size_t n);
+
+// Binari EFI noti, riconosciuti dall'hash Authenticode SHA-256 che il firmware misura nel log TPM (PCR4).
+// L'hash non dipende dal nome né dalla posizione del file: rinominarlo o spostarlo non serve a nasconderlo.
+struct KnownEfi { const char* sha256; Sev sev; const wchar_t* title; };
+static const KnownEfi kKnownEfi[] = {
+    { "ae8b2a05eee456f853b3c0645f9f3ace6c0e11ddcbdf86dbf22692d699063b8c", S_HIGH,
+      L"Linux PreLoader nella catena di avvio: bypass di Secure Boot che fa partire codice EFI non firmato" },
+    { "3c736406d0519632ff6fe82694a06455eef9674d7df9a0efb5e5eb8d4af05253", S_HIGH,
+      L"HashTool (kit PreLoader) eseguito all'avvio: è stato registrato a mano l'hash di un binario EFI non firmato" },
+    { "905138422ac9b8c18f13189c30b06d3be77c097b59058a63c7fe7204f7a33b5e", S_CRITICAL,
+      L"EFI Loader di cheat noto (Xenora) eseguito prima di Windows" },
+};
+static const KnownEfi* FindKnownEfi(const std::string& sha256) {
+    for (auto& k : kKnownEfi) if (sha256 == k.sha256) return &k;
+    return nullptr;
+}
+
+// Analizza un log TCG e segnala le anomalie; restituisce quante ne ha trovate.
+static int AnalyzeTcgLog(const std::vector<BYTE>& log, const std::wstring& source) {
+    if (log.size() < 64) return 0;
     const BYTE* d = log.data(); size_t n = log.size(), off = 0;
     std::map<WORD, WORD> algSize = { {0x0004, 20}, {0x000B, 32}, {0x000C, 48}, {0x000D, 64}, {0x0012, 32} };
     bool agile = false;
     {   // primo evento: formato SHA1 classico; se è "Spec ID Event03" il resto è crypto-agile
         DWORD type = *(DWORD*)(d + 4), sz = *(DWORD*)(d + 28);
-        if (32ull + sz > n) return;
+        if (32ull + sz > n) return 0;
         if (type == 3 && sz >= 28 && memcmp(d + 32, "Spec ID Event03", 15) == 0) {
             agile = true;
             DWORD cnt = *(DWORD*)(d + 32 + 24);
@@ -1088,6 +1103,7 @@ static void CheckMeasuredBoot() {
     int apps = 0, flagged = 0, events = 0;
     while (off + 16 <= n) {
         DWORD type = *(DWORD*)(d + off + 4), sz; size_t data;
+        std::string sha256;         // digest SHA-256 dell'evento: per le immagini EFI è il loro hash Authenticode
         if (agile) {
             DWORD cnt = *(DWORD*)(d + off + 8); size_t o = off + 12;
             if (cnt > 16) break;
@@ -1096,6 +1112,7 @@ static void CheckMeasuredBoot() {
                 if (o + 2 > n) { ok = false; break; }
                 auto it = algSize.find(*(WORD*)(d + o));
                 if (it == algSize.end()) { ok = false; break; }
+                if (it->first == 0x000B && o + 2 + 32 <= n) sha256 = BytesToHex(d + o + 2, 32);
                 o += 2 + it->second;
             }
             if (!ok || o + 4 > n) break;
@@ -1114,8 +1131,16 @@ static void CheckMeasuredBoot() {
                 std::wstring origin = ep.usb ? L"USB" : ep.net ? L"rete (PXE)" : ep.cdrom ? L"CD/DVD" : ep.partition >= 0 ? F(L"disco, partizione %d", ep.partition) : ep.firmware ? L"firmware" : L"origine non indicata";
                 if (type == 0x80000003) {
                     apps++;
+                    if (!sha256.empty()) origin += L" | sha256 " + Wide(sha256.c_str());
                     auto ends = [&](const wchar_t* s) { size_t l = wcslen(s); return lf.size() >= l && lf.compare(lf.size() - l, l, s) == 0; };
                     bool ms = ends(L"\\efi\\microsoft\\boot\\bootmgfw.efi") || ends(L"\\efi\\boot\\bootx64.efi") || ends(L"\\windows\\system32\\winload.efi") || ends(L"\\windows\\system32\\winresume.efi") || ends(L"\\efi\\microsoft\\boot\\memtest.efi");
+                    std::wstring shown = ep.file.empty() ? L"<senza percorso>" : ep.file;
+                    if (const KnownEfi* k = FindKnownEfi(sha256)) { flagged++; Report(k->sev, L"PREBOOT", k->title, shown + L" | " + origin); }
+                    else if (ends(L"\\hashtool.efi") || ends(L"\\preloader.efi") || ends(L"\\loader.efi")) {
+                        flagged++;
+                        Report(S_HIGH, L"PREBOOT", F(L"File con nome tipico del kit PreLoader nella catena di avvio: %s", shown.c_str()),
+                            origin + L" | PreLoader avvia sempre un file chiamato loader.efi dopo che il suo hash è stato registrato con HashTool");
+                    }
                     if (ep.usb || ep.net || ep.cdrom) { flagged++; Report(S_HIGH, L"PREBOOT", F(L"Applicazione EFI avviata da supporto esterno prima di Windows: %s", ep.file.empty() ? L"<senza percorso>" : ep.file.c_str()), origin + L" | tipico dei cheat/mapper EFI lanciati da chiavetta (ma anche di un installer o di un live USB)"); }
                     else if (!ep.file.empty() && !ms) { flagged++; Report(S_HIGH, L"PREBOOT", F(L"Applicazione EFI non Microsoft nella catena di boot: %s", ep.file.c_str()), origin + L" | loader EFI di terze parti (cheat, oppure GRUB/shim/rEFInd in dual boot)"); }
                     else Report(S_INFO, L"PREBOOT", F(L"Boot app: %s", ep.file.empty() ? L"<interna al firmware>" : ep.file.c_str()), origin);
@@ -1129,6 +1154,16 @@ static void CheckMeasuredBoot() {
         off = data + sz;
     }
     Report(S_INFO, L"PREBOOT", F(L"Log TPM analizzato (%s): %d eventi, %d applicazioni EFI, %d anomalie", source.c_str(), events, apps, flagged));
+    return flagged;
+}
+
+static void CheckMeasuredBoot() {
+    std::vector<BYTE> log; std::wstring source;
+    if (!GetTcgLog(log, source) || log.size() < 64) {
+        Report(S_LOW, L"PREBOOT", L"Nessun log TPM di measured boot disponibile: la catena di pre-boot (EFI) non è verificabile", L"TPM assente/disattivato oppure servono privilegi di amministratore");
+        return;
+    }
+    AnalyzeTcgLog(log, source);
 }
 
 // ───────────────────────────── 10. tracce forensi / anti-forensics ─────────────────────────────
@@ -1820,6 +1855,32 @@ static int RunLogicTests() {
     BYTE bad[6] = { 4, 4, 0xFF, 0xFF, 0x41, 0 };
     ep = ParseDevicePath(bad, sizeof(bad));
     check(ep.file.empty(), L"Pre-boot: device path corrotto non causa letture fuori buffer");
+
+    // log di avvio sintetico: intestazione crypto-agile (solo SHA-256) + un'applicazione EFI con hash e percorso scelti
+    auto makeLog = [&](const char* shaHex, const wchar_t* filePath, size_t pathBytes) {
+        std::vector<BYTE> log, digest, path;
+        auto put = [&](const void* p, size_t n) { log.insert(log.end(), (const BYTE*)p, (const BYTE*)p + n); };
+        auto put32 = [&](DWORD v) { put(&v, 4); };
+        BYTE spec[33] = {}; memcpy(spec, "Spec ID Event03", 15); *(DWORD*)(spec + 24) = 1; *(WORD*)(spec + 28) = 0x000B; *(WORD*)(spec + 30) = 32;
+        BYTE zero[20] = {};
+        put32(0); put32(3); put(zero, 20); put32(sizeof(spec)); put(spec, sizeof(spec));
+        HexToBytes(shaHex, digest);
+        auto pnode = [&](BYTE type, BYTE sub, const void* data, size_t n) { path.push_back(type); path.push_back(sub); WORD len = (WORD)(n + 4); path.insert(path.end(), (BYTE*)&len, (BYTE*)&len + 2); path.insert(path.end(), (const BYTE*)data, (const BYTE*)data + n); };
+        BYTE hdNode[38] = {}; *(int*)hdNode = 1;
+        pnode(4, 1, hdNode, sizeof(hdNode)); pnode(4, 4, filePath, pathBytes); pnode(0x7F, 0xFF, nullptr, 0);
+        BYTE img[32] = {}; *(u64*)(img + 24) = path.size();
+        put32(4); put32(0x80000003); put32(1); WORD alg = 0x000B; put(&alg, 2); put(digest.data(), 32);
+        put32((DWORD)(sizeof(img) + path.size())); put(img, sizeof(img)); put(path.data(), path.size());
+        return log;
+    };
+    Sev savedMin = g_minSev; g_minSev = (Sev)(S_CRITICAL + 1);        // i test non devono stampare né registrare rilevamenti
+    const wchar_t bootmgr[] = L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi", renamed[] = L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi", ldr[] = L"\\EFI\\BOOT\\loader.efi";
+    const char* clean = "1111111111111111111111111111111111111111111111111111111111111111";
+    check(AnalyzeTcgLog(makeLog(clean, bootmgr, sizeof(bootmgr)), L"test") == 0, L"Pre-boot: catena pulita (solo boot manager Microsoft) -> nessuna anomalia");
+    check(AnalyzeTcgLog(makeLog("ae8b2a05eee456f853b3c0645f9f3ace6c0e11ddcbdf86dbf22692d699063b8c", renamed, sizeof(renamed)), L"test") == 1, L"Pre-boot: PreLoader rinominato in bootmgfw.efi -> riconosciuto dall'hash");
+    check(AnalyzeTcgLog(makeLog("905138422ac9b8c18f13189c30b06d3be77c097b59058a63c7fe7204f7a33b5e", renamed, sizeof(renamed)), L"test") == 1, L"Pre-boot: loader Xenora rinominato -> riconosciuto dall'hash");
+    check(AnalyzeTcgLog(makeLog(clean, ldr, sizeof(ldr)), L"test") >= 1, L"Pre-boot: loader.efi ricompilato (hash sconosciuto) -> riconosciuto dal nome");
+    g_minSev = savedMin;
 
     check(IsVulnDriver(L"iqvw64e.sys") && !IsVulnDriver(L"ntfs.sys"), L"Driver: lista dei driver vulnerabili");
     check(RiskyDir(L"c:\\users\\x\\appdata\\local\\temp\\a.sys") && !RiskyDir(L"c:\\windows\\system32\\drivers\\a.sys"), L"Percorsi: cartelle a rischio");
